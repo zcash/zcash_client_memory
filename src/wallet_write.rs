@@ -13,38 +13,42 @@ use zcash_client_backend::{
     TransferType,
     address::UnifiedAddress,
     data_api::{
-        AccountBirthday, DecryptedTransaction, ScannedBlock, SentTransaction,
+        AccountBirthday, DecryptedTransaction, OutputLockStore, ScannedBlock, SentTransaction,
         SentTransactionOutput, WalletRead, WalletWrite,
+        error::LockError,
     },
     data_api::{
         AccountPurpose, AccountSource, SAPLING_SHARD_HEIGHT, TransactionStatus,
         WalletCommitmentTrees as _, Zip32Derivation,
         chain::ChainState,
         error::RewindError,
+        ll::ReceivedShieldedOutput,
         scanning::{ScanPriority, ScanRange},
     },
     keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey},
-    wallet::{NoteId, Recipient, WalletTransparentOutput},
+    wallet::{LockOwner, NoteId, OutputRef, Recipient, WalletTransparentOutput},
 };
+
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::{
     PoolType,
-    ShieldedProtocol::{self, Sapling},
+    ShieldedPool::{self, Sapling},
     TxId,
     consensus::{self, BlockHeight, NetworkUpgrade},
 };
 use zip32::{DiversifierIndex, fingerprint::SeedFingerprint};
 
 use crate::{
-    MemoryWalletBlock, MemoryWalletDb, Nullifier, PRUNING_DEPTH, ReceivedNote, VERIFY_LOOKAHEAD,
+    AccountId, MemoryWalletBlock, MemoryWalletDb, Nullifier, PRUNING_DEPTH, ReceivedNote, VERIFY_LOOKAHEAD,
     error::Error,
 };
 
 #[cfg(feature = "orchard")]
 use {
-    shardtree::error::ShardTreeError, std::collections::BTreeMap,
-    zcash_client_backend::data_api::ORCHARD_SHARD_HEIGHT,
-    zcash_protocol::ShieldedProtocol::Orchard,
+    shardtree::error::ShardTreeError,
+    std::collections::BTreeMap,
+    zcash_client_backend::data_api::{IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT},
+    zcash_protocol::ShieldedPool::Orchard,
 };
 
 #[cfg(feature = "transparent-inputs")]
@@ -55,6 +59,149 @@ use {
     },
 };
 
+impl<P: consensus::Parameters> OutputLockStore for MemoryWalletDb<P> {
+    type Error = Error;
+    type AccountId = AccountId;
+
+    fn lock_outputs(
+        &mut self,
+        outputs: &[OutputRef],
+        owner: LockOwner,
+        lock_expiry_height: BlockHeight,
+    ) -> Result<usize, LockError<Self::Error>> {
+        for output in outputs {
+            if self
+                .account_for_output_ref(output)
+                .map_err(LockError::Storage)?
+                .is_none()
+            {
+                return Err(LockError::LockFailure(*output));
+            }
+            if !self
+                .is_output_lockable_by(output, owner)
+                .map_err(LockError::Storage)?
+            {
+                return Err(LockError::LockFailure(*output));
+            }
+        }
+        for output in outputs {
+            match output.pool() {
+                PoolType::Shielded(pool) => {
+                    // An index that doesn't fit in `u16` can't refer to a shielded output.
+                    let note_id = u16::try_from(output.output_index())
+                        .ok()
+                        .map(|index| NoteId::new(*output.txid(), pool, index));
+                    if let Some(note) = self
+                        .received_notes
+                        .iter_mut()
+                        .find(|n| Some(n.note_id) == note_id)
+                    {
+                        note.lock_expiry_height = Some(lock_expiry_height);
+                        note.lock_owner = Some(owner);
+                    }
+                }
+                PoolType::Transparent => {
+                    let outpoint = OutPoint::new((*output.txid()).into(), output.output_index());
+                    if let Some(txo) = self.transparent_received_outputs.get_mut(&outpoint) {
+                        txo.lock_expiry_height = Some(lock_expiry_height);
+                        txo.lock_owner = Some(owner);
+                    }
+                }
+            }
+        }
+        Ok(outputs.len())
+    }
+
+    fn unlock_output(&mut self, output: &OutputRef, owner: LockOwner) -> Result<bool, Self::Error> {
+        let is_owned = match output.pool() {
+            PoolType::Shielded(pool) => {
+                // An index that doesn't fit in `u16` can't refer to a shielded output.
+                let note_id = u16::try_from(output.output_index())
+                    .ok()
+                    .map(|index| NoteId::new(*output.txid(), pool, index));
+                self.received_notes
+                    .iter_mut()
+                    .find(|n| Some(n.note_id) == note_id)
+                    .and_then(|note| {
+                        if note.lock_owner == Some(owner) {
+                            note.lock_expiry_height = None;
+                            note.lock_owner = None;
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    })
+            }
+            PoolType::Transparent => {
+                let outpoint = OutPoint::new((*output.txid()).into(), output.output_index());
+                self.transparent_received_outputs
+                    .get_mut(&outpoint)
+                    .and_then(|txo| {
+                        if txo.lock_owner == Some(owner) {
+                            txo.lock_expiry_height = None;
+                            txo.lock_owner = None;
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    })
+            }
+        };
+        Ok(is_owned.unwrap_or(false))
+    }
+
+    fn clear_locked_outputs(&mut self, account: Self::AccountId) -> Result<usize, Self::Error> {
+        let mut count = 0;
+        for note in self.received_notes.iter_mut() {
+            if note.account_id == account && note.lock_expiry_height.is_some() {
+                note.lock_expiry_height = None;
+                note.lock_owner = None;
+                count += 1;
+            }
+        }
+        #[cfg(feature = "transparent-inputs")]
+        for txo in self.transparent_received_outputs.values_mut() {
+            if txo.account_id == account && txo.lock_expiry_height.is_some() {
+                txo.lock_expiry_height = None;
+                txo.lock_owner = None;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn get_locked_outputs(&self, account: Self::AccountId) -> Result<Vec<OutputRef>, Self::Error> {
+        // Without a known chain tip, stored locks are treated as active, as in
+        // `is_output_lockable_by`.
+        let chain_tip = self.chain_height()?;
+        let mut result = Vec::new();
+        for note in self.received_notes.iter() {
+            if note.account_id == account
+                && note
+                    .lock_expiry_height
+                    .is_some_and(|h| chain_tip.is_none_or(|tip| h > tip))
+            {
+                result.push(OutputRef::from(note.note_id));
+            }
+        }
+        #[cfg(feature = "transparent-inputs")]
+        for (outpoint, txo) in self.transparent_received_outputs.iter() {
+            if txo.account_id == account
+                && txo
+                    .lock_expiry_height
+                    .is_some_and(|h| chain_tip.is_none_or(|tip| h > tip))
+            {
+                result.push(OutputRef::new(
+                    TxId::from_bytes(*outpoint.hash()),
+                    PoolType::Transparent,
+                    outpoint.n(),
+                ));
+            }
+        }
+        Ok(result)
+    }
+}
+
 impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
     type UtxoRef = OutPoint;
 
@@ -64,7 +211,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         seed: &SecretVec<u8>,
         birthday: &AccountBirthday,
         key_source: Option<&str>,
-    ) -> Result<(Self::AccountId, UnifiedSpendingKey), Self::Error> {
+    ) -> Result<(<Self as WalletRead>::AccountId, UnifiedSpendingKey), <Self as WalletRead>::Error> {
         if cfg!(not(test)) {
             unimplemented!(
                 "Memwallet does not support adding accounts from seed phrases. 
@@ -72,10 +219,10 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             )
         } else {
             let seed_fingerprint = SeedFingerprint::from_seed(seed.expose_secret())
-                .ok_or(Self::Error::InvalidSeedLength)?;
+                .ok_or(<Self as WalletRead>::Error::InvalidSeedLength)?;
             let account_index = self
                 .max_zip32_account_index(&seed_fingerprint)?
-                .map(|a| a.next().ok_or(Self::Error::AccountOutOfRange))
+                .map(|a| a.next().ok_or(<Self as WalletRead>::Error::AccountOutOfRange))
                 .transpose()?
                 .unwrap_or(zip32::AccountId::ZERO);
 
@@ -102,16 +249,16 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         }
     }
 
-    fn delete_account(&mut self, account: Self::AccountId) -> Result<(), Self::Error> {
+    fn delete_account(&mut self, account: <Self as WalletRead>::AccountId) -> Result<(), <Self as WalletRead>::Error> {
         self.accounts.accounts.remove(&account);
         todo!("remove all transactions associated with the account")
     }
 
     fn get_next_available_address(
         &mut self,
-        account: Self::AccountId,
+        account: <Self as WalletRead>::AccountId,
         request: UnifiedAddressRequest,
-    ) -> Result<Option<(UnifiedAddress, DiversifierIndex)>, Self::Error> {
+    ) -> Result<Option<(UnifiedAddress, DiversifierIndex)>, <Self as WalletRead>::Error> {
         tracing::debug!("get_next_available_address");
         self.accounts
             .get_mut(account)
@@ -120,7 +267,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             .map(|a| a.flatten())
     }
 
-    fn update_chain_tip(&mut self, tip_height: BlockHeight) -> Result<(), Self::Error> {
+    fn update_chain_tip(&mut self, tip_height: BlockHeight) -> Result<(), <Self as WalletRead>::Error> {
         tracing::debug!("update_chain_tip");
         // If the caller provided a chain tip that is before Sapling activation, do nothing.
         let sapling_activation = match self.params.activation_height(NetworkUpgrade::Sapling) {
@@ -281,8 +428,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
     fn put_blocks(
         &mut self,
         from_state: &ChainState,
-        blocks: Vec<ScannedBlock<Self::AccountId>>,
-    ) -> Result<(), Self::Error> {
+        blocks: Vec<ScannedBlock<<Self as WalletRead>::AccountId>>,
+    ) -> Result<(), <Self as WalletRead>::Error> {
         tracing::debug!("put_blocks");
         let mut last_scanned_height = None;
         struct BlockPositions {
@@ -290,6 +437,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             sapling_start_position: Position,
             #[cfg(feature = "orchard")]
             orchard_start_position: Position,
+            #[cfg(feature = "orchard")]
+            ironwood_start_position: Position,
         }
         let start_positions = blocks.first().map(|block| BlockPositions {
             height: block.height(),
@@ -302,11 +451,18 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 u64::from(block.orchard().final_tree_size())
                     - u64::try_from(block.orchard().commitments().len()).unwrap(),
             ),
+            #[cfg(feature = "orchard")]
+            ironwood_start_position: Position::from(
+                u64::from(block.ironwood().final_tree_size())
+                    - u64::try_from(block.ironwood().commitments().len()).unwrap(),
+            ),
         });
 
         let mut sapling_commitments = vec![];
         #[cfg(feature = "orchard")]
         let mut orchard_commitments = vec![];
+        #[cfg(feature = "orchard")]
+        let mut ironwood_commitments = vec![];
         let mut note_positions = vec![];
         for block in blocks.into_iter() {
             let mut transactions = HashMap::new();
@@ -335,6 +491,12 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 #[cfg(feature = "orchard")]
                 for spend in transaction.orchard_spends() {
                     self.mark_orchard_note_spent(*spend.nf(), txid)?;
+                }
+
+                // Mark the Ironwood nullifiers of the spent notes as spent in the `ironwood_spends` map.
+                #[cfg(feature = "orchard")]
+                for spend in transaction.ironwood_spends() {
+                    self.mark_ironwood_note_spent(*spend.nf(), txid)?;
                 }
 
                 for output in transaction.sapling_outputs() {
@@ -382,6 +544,29 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                     self.insert_received_orchard_note(note_id, output, spent_in)
                 }
 
+                #[cfg(feature = "orchard")]
+                for output in transaction.ironwood_outputs().iter() {
+                    // Insert the memo into the `memos` map.
+                    let note_id = NoteId::new(
+                        txid,
+                        ShieldedPool::Ironwood,
+                        u16::try_from(output.index())
+                            .expect("output indices are representable as u16"),
+                    );
+                    if let Ok(Some(memo)) = self.get_memo(note_id) {
+                        memos.insert(note_id, memo.encode());
+                    }
+                    // Check whether this note was spent in a later block range that
+                    // we previously scanned.
+                    let spent_in = output
+                        .nf()
+                        .and_then(|nf| self.nullifiers.get(&Nullifier::Ironwood(*nf)))
+                        .and_then(|(height, tx_idx)| self.tx_locator.get(*height, *tx_idx))
+                        .copied();
+
+                    self.insert_received_ironwood_note(note_id, output, spent_in)
+                }
+
                 transactions.insert(txid, transaction.clone());
             }
 
@@ -389,20 +574,25 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             self.insert_sapling_nullifier_map(block.height(), block.sapling().nullifier_map())?;
             #[cfg(feature = "orchard")]
             self.insert_orchard_nullifier_map(block.height(), block.orchard().nullifier_map())?;
+            #[cfg(feature = "orchard")]
+            self.insert_ironwood_nullifier_map(block.height(), block.ironwood().nullifier_map())?;
             note_positions.extend(block.transactions().iter().flat_map(|wtx| {
-                let iter = wtx.sapling_outputs().iter().map(|out| {
-                    (
-                        ShieldedProtocol::Sapling,
-                        out.note_commitment_tree_position(),
-                    )
-                });
+                let iter = wtx
+                    .sapling_outputs()
+                    .iter()
+                    .map(|out| (ShieldedPool::Sapling, out.note_commitment_tree_position()));
                 #[cfg(feature = "orchard")]
-                let iter = iter.chain(wtx.orchard_outputs().iter().map(|out| {
-                    (
-                        ShieldedProtocol::Orchard,
-                        out.note_commitment_tree_position(),
-                    )
-                }));
+                let iter = iter.chain(
+                    wtx.orchard_outputs()
+                        .iter()
+                        .map(|out| (ShieldedPool::Orchard, out.note_commitment_tree_position())),
+                );
+                #[cfg(feature = "orchard")]
+                let iter = iter.chain(
+                    wtx.ironwood_outputs()
+                        .iter()
+                        .map(|out| (ShieldedPool::Ironwood, out.note_commitment_tree_position())),
+                );
 
                 iter
             }));
@@ -419,6 +609,10 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 orchard_commitment_tree_size: Some(block.orchard().final_tree_size()),
                 #[cfg(feature = "orchard")]
                 orchard_action_count: Some(block.orchard().commitments().len().try_into().unwrap()),
+                #[cfg(feature = "orchard")]
+                ironwood_commitment_tree_size: Some(block.ironwood().final_tree_size()),
+                #[cfg(feature = "orchard")]
+                ironwood_action_count: Some(block.ironwood().commitments().len().try_into().unwrap()),
             };
 
             // Insert transaction metadata into the transaction table
@@ -434,6 +628,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             sapling_commitments.extend(block_commitments.sapling.into_iter().map(Some));
             #[cfg(feature = "orchard")]
             orchard_commitments.extend(block_commitments.orchard.into_iter().map(Some));
+            #[cfg(feature = "orchard")]
+            ironwood_commitments.extend(block_commitments.ironwood.into_iter().map(Some));
         }
 
         if let Some((start_positions, last_scanned_height)) =
@@ -474,6 +670,23 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 .map(|res| (res.subtree, res.checkpoints))
                 .collect::<Vec<_>>();
 
+            #[cfg(feature = "orchard")]
+            let ironwood_subtrees = ironwood_commitments
+                .par_chunks_mut(CHUNK_SIZE)
+                .enumerate()
+                .filter_map(|(i, chunk)| {
+                    let start = start_positions.ironwood_start_position + (i * CHUNK_SIZE) as u64;
+                    let end = start + chunk.len() as u64;
+
+                    shardtree::LocatedTree::from_iter(
+                        start..end,
+                        IRONWOOD_SHARD_HEIGHT.into(),
+                        chunk.iter_mut().map(|n| n.take().expect("always Some")),
+                    )
+                })
+                .map(|res| (res.subtree, res.checkpoints))
+                .collect::<Vec<_>>();
+
             // Collect the complete set of Sapling checkpoints
             #[cfg(feature = "orchard")]
             let sapling_checkpoint_positions: BTreeMap<BlockHeight, Position> = sapling_subtrees
@@ -490,23 +703,41 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 .collect();
 
             #[cfg(feature = "orchard")]
-            let (missing_sapling_checkpoints, missing_orchard_checkpoints) = (
-                ensure_checkpoints(
-                    orchard_checkpoint_positions.keys(),
-                    &sapling_checkpoint_positions,
-                    from_state.final_sapling_tree(),
-                ),
-                ensure_checkpoints(
-                    sapling_checkpoint_positions.keys(),
-                    &orchard_checkpoint_positions,
-                    from_state.final_orchard_tree(),
-                ),
-            );
+            let ironwood_checkpoint_positions: BTreeMap<BlockHeight, Position> = ironwood_subtrees
+                .iter()
+                .flat_map(|(_, checkpoints)| checkpoints.iter())
+                .map(|(k, v)| (*k, *v))
+                .collect();
+
+            #[cfg(feature = "orchard")]
+            let (missing_sapling_checkpoints, missing_orchard_checkpoints, missing_ironwood_checkpoints) = {
+                let sapling_set: BTreeSet<BlockHeight> = sapling_checkpoint_positions.keys().copied().collect();
+                let orchard_set: BTreeSet<BlockHeight> = orchard_checkpoint_positions.keys().copied().collect();
+                let ironwood_set: BTreeSet<BlockHeight> = ironwood_checkpoint_positions.keys().copied().collect();
+
+                (
+                    ensure_checkpoints(
+                        orchard_set.union(&ironwood_set),
+                        &sapling_checkpoint_positions,
+                        from_state.final_sapling_tree(),
+                    ),
+                    ensure_checkpoints(
+                        sapling_set.union(&ironwood_set),
+                        &orchard_checkpoint_positions,
+                        from_state.final_orchard_tree(),
+                    ),
+                    ensure_checkpoints(
+                        sapling_set.union(&orchard_set),
+                        &ironwood_checkpoint_positions,
+                        from_state.final_ironwood_tree(),
+                    ),
+                )
+            };
 
             // Update the Sapling note commitment tree with all newly read note commitments
             {
                 let mut sapling_subtrees_iter = sapling_subtrees.into_iter();
-                self.with_sapling_tree_mut::<_, _, Self::Error>(|sapling_tree| {
+                self.with_sapling_tree_mut::<_, _, <Self as WalletRead>::Error>(|sapling_tree| {
                     sapling_tree.insert_frontier(
                         from_state.final_sapling_tree().clone(),
                         Retention::Checkpoint {
@@ -519,7 +750,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                         sapling_tree.insert_tree(tree, checkpoints)?;
                     }
 
-                    // Ensure we have a Sapling checkpoint for each checkpointed Orchard block height.
+                    // Ensure we have a Sapling checkpoint for each checkpointed Orchard or Ironwood block height.
                     // We skip all checkpoints below the minimum retained checkpoint in the
                     // Sapling tree, because branches below this height may be pruned.
                     #[cfg(feature = "orchard")]
@@ -548,7 +779,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             #[cfg(feature = "orchard")]
             {
                 let mut orchard_subtrees = orchard_subtrees.into_iter();
-                self.with_orchard_tree_mut::<_, _, Self::Error>(|orchard_tree| {
+                self.with_orchard_tree_mut::<_, _, <Self as WalletRead>::Error>(|orchard_tree| {
                     orchard_tree.insert_frontier(
                         from_state.final_orchard_tree().clone(),
                         Retention::Checkpoint {
@@ -561,7 +792,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                         orchard_tree.insert_tree(tree, checkpoints)?;
                     }
 
-                    // Ensure we have an Orchard checkpoint for each checkpointed Sapling block height.
+                    // Ensure we have an Orchard checkpoint for each checkpointed Sapling or Ironwood block height.
                     // We skip all checkpoints below the minimum retained checkpoint in the
                     // Orchard tree, because branches below this height may be pruned.
                     {
@@ -574,6 +805,46 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                         for (height, checkpoint) in &missing_orchard_checkpoints {
                             if *height > min_checkpoint_height {
                                 orchard_tree
+                                    .store_mut()
+                                    .add_checkpoint(*height, checkpoint.clone())
+                                    .map_err(ShardTreeError::Storage)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+
+            // Update the Ironwood note commitment tree with all newly read note commitments
+            #[cfg(feature = "orchard")]
+            {
+                let mut ironwood_subtrees = ironwood_subtrees.into_iter();
+                self.with_ironwood_tree_mut::<_, _, <Self as WalletRead>::Error>(|ironwood_tree| {
+                    ironwood_tree.insert_frontier(
+                        from_state.final_ironwood_tree().clone(),
+                        Retention::Checkpoint {
+                            id: from_state.block_height(),
+                            marking: Marking::Reference,
+                        },
+                    )?;
+
+                    for (tree, checkpoints) in &mut ironwood_subtrees {
+                        ironwood_tree.insert_tree(tree, checkpoints)?;
+                    }
+
+                    // Ensure we have an Ironwood checkpoint for each checkpointed Sapling/Orchard block height.
+                    // We skip all checkpoints below the minimum retained checkpoint in the
+                    // Ironwood tree, because branches below this height may be pruned.
+                    {
+                        let min_checkpoint_height = ironwood_tree
+                            .store()
+                            .min_checkpoint_id()
+                            .map_err(ShardTreeError::Storage)?
+                            .expect("At least one checkpoint was inserted (by insert_frontier)");
+
+                        for (height, checkpoint) in &missing_ironwood_checkpoints {
+                            if *height > min_checkpoint_height {
+                                ironwood_tree
                                     .store_mut()
                                     .add_checkpoint(*height, checkpoint.clone())
                                     .map_err(ShardTreeError::Storage)?;
@@ -599,8 +870,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
     /// Adds a transparent UTXO received by the wallet to the data store.
     fn put_received_transparent_utxo(
         &mut self,
-        _output: &WalletTransparentOutput<Self::AccountId>,
-    ) -> Result<Self::UtxoRef, Self::Error> {
+        _output: &WalletTransparentOutput<<Self as WalletRead>::AccountId>,
+    ) -> Result<Self::UtxoRef, <Self as WalletRead>::Error> {
         tracing::debug!("put_received_transparent_utxo");
         #[cfg(feature = "transparent-inputs")]
         {
@@ -619,8 +890,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
 
     fn store_decrypted_tx(
         &mut self,
-        d_tx: DecryptedTransaction<Transaction, Self::AccountId>,
-    ) -> Result<(), Self::Error> {
+        d_tx: DecryptedTransaction<Transaction, <Self as WalletRead>::AccountId>,
+    ) -> Result<(), <Self as WalletRead>::Error> {
         tracing::debug!("store_decrypted_tx");
         self.tx_table.put_tx_data(d_tx.tx(), None, None);
         if let Some(height) = d_tx.mined_height() {
@@ -652,8 +923,9 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
 
             match output.transfer_type() {
                 TransferType::Outgoing => {
+                    let note = output.to_wallet_note();
                     let recipient = {
-                        let receiver = Receiver::Sapling(output.note().recipient());
+                        let receiver = note.receiver();
                         let wallet_address = self
                             .accounts
                             .get(*output.account())
@@ -668,14 +940,14 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
 
                         Recipient::External {
                             recipient_address: wallet_address,
-                            output_pool: PoolType::SAPLING,
+                            output_pool: PoolType::Shielded(note.pool()),
                         }
                     };
 
                     let sent_tx_output = SentTransactionOutput::from_parts(
                         output.index(),
                         recipient,
-                        output.note_value(),
+                        note.value(),
                         Some(output.memo().clone()),
                     );
                     self.sent_notes.put_sent_output(
@@ -685,15 +957,17 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                     );
                 }
                 TransferType::AccountInternal => {
-                    let recipient = Recipient::InternalAccount {
+                    let note = output.to_wallet_note();
+                    let value = note.value();
+                    let recipient = Recipient::InternalShielded {
                         receiving_account: *output.account(),
                         external_address: None,
-                        note: Box::new(Note::Sapling(output.note().clone())),
+                        note: Box::new(note),
                     };
                     let sent_tx_output = SentTransactionOutput::from_parts(
                         output.index(),
                         recipient,
-                        output.note_value(),
+                        value,
                         Some(output.memo().clone()),
                     );
 
@@ -726,8 +1000,9 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             }
             match output.transfer_type() {
                 TransferType::Outgoing => {
+                    let note = output.to_wallet_note();
                     let recipient = {
-                        let receiver = Receiver::Orchard(output.note().recipient());
+                        let receiver = note.receiver();
                         let wallet_address = self
                             .accounts
                             .get(*output.account())
@@ -742,14 +1017,14 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
 
                         Recipient::External {
                             recipient_address: wallet_address,
-                            output_pool: PoolType::ORCHARD,
+                            output_pool: PoolType::Shielded(note.pool()),
                         }
                     };
 
                     let sent_tx_output = SentTransactionOutput::from_parts(
                         output.index(),
                         recipient,
-                        output.note_value(),
+                        note.value(),
                         Some(output.memo().clone()),
                     );
                     self.sent_notes.put_sent_output(
@@ -759,15 +1034,17 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                     );
                 }
                 TransferType::AccountInternal => {
-                    let recipient = Recipient::InternalAccount {
+                    let note = output.to_wallet_note();
+                    let value = note.value();
+                    let recipient = Recipient::InternalShielded {
                         receiving_account: *output.account(),
                         external_address: None,
-                        note: Box::new(Note::Orchard(*output.note())),
+                        note: Box::new(note),
                     };
                     let sent_tx_output = SentTransactionOutput::from_parts(
                         output.index(),
                         recipient,
-                        output.note_value(),
+                        value,
                         Some(output.memo().clone()),
                     );
 
@@ -785,6 +1062,83 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 }
                 TransferType::Incoming => {
                     todo!("store decrypted tx orchard incoming")
+                }
+                TransferType::WalletInternal => unreachable!(
+                    "TransferType::WalletInternal is only produced for transparent outputs"
+                ),
+            }
+        }
+
+        #[cfg(feature = "orchard")]
+        for output in d_tx.ironwood_outputs() {
+            #[cfg(feature = "transparent-inputs")]
+            {
+                tx_has_wallet_outputs = true;
+            }
+            match output.transfer_type() {
+                TransferType::Outgoing => {
+                    let note = output.to_wallet_note();
+                    let recipient = {
+                        let receiver = note.receiver();
+                        let wallet_address = self
+                            .accounts
+                            .get(*output.account())
+                            .map(|acc| {
+                                acc.select_receiving_address(self.params.network_type(), &receiver)
+                            })
+                            .transpose()?
+                            .flatten()
+                            .unwrap_or_else(|| {
+                                receiver.to_zcash_address(self.params.network_type())
+                            });
+
+                        Recipient::External {
+                            recipient_address: wallet_address,
+                            output_pool: PoolType::Shielded(note.pool()),
+                        }
+                    };
+
+                    let sent_tx_output = SentTransactionOutput::from_parts(
+                        output.index(),
+                        recipient,
+                        note.value(),
+                        Some(output.memo().clone()),
+                    );
+                    self.sent_notes.put_sent_output(
+                        d_tx.tx().txid(),
+                        *output.account(),
+                        &sent_tx_output,
+                    );
+                }
+                TransferType::AccountInternal => {
+                    let note = output.to_wallet_note();
+                    let value = note.value();
+                    let recipient = Recipient::InternalShielded {
+                        receiving_account: *output.account(),
+                        external_address: None,
+                        note: Box::new(note),
+                    };
+                    let sent_tx_output = SentTransactionOutput::from_parts(
+                        output.index(),
+                        recipient,
+                        value,
+                        Some(output.memo().clone()),
+                    );
+
+                    self.received_notes
+                        .insert_received_note(ReceivedNote::from_sent_tx_output(
+                            d_tx.tx().txid(),
+                            &sent_tx_output,
+                        )?);
+
+                    self.sent_notes.put_sent_output(
+                        d_tx.tx().txid(),
+                        *output.account(),
+                        &sent_tx_output,
+                    );
+                }
+                TransferType::Incoming => {
+                    todo!("store decrypted tx ironwood incoming")
                 }
                 TransferType::WalletInternal => unreachable!(
                     "TransferType::WalletInternal is only produced for transparent outputs"
@@ -940,8 +1294,9 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         {
             let detectable_via_scanning = d_tx.tx().sapling_bundle().is_some();
             #[cfg(feature = "orchard")]
-            let detectable_via_scanning =
-                detectable_via_scanning | d_tx.tx().orchard_bundle().is_some();
+            let detectable_via_scanning = detectable_via_scanning
+                | d_tx.tx().orchard_bundle().is_some()
+                | d_tx.tx().ironwood_bundle().is_some();
 
             if d_tx.mined_height().is_none() && !detectable_via_scanning {
                 self.transaction_data_request_queue
@@ -951,7 +1306,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         Ok(())
     }
 
-    fn set_tx_trust(&mut self, _txid: TxId, _trusted: bool) -> Result<(), Self::Error> {
+    fn set_tx_trust(&mut self, _txid: TxId, _trusted: bool) -> Result<(), <Self as WalletRead>::Error> {
         todo!()
     }
 
@@ -961,9 +1316,13 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
     /// block, this function does nothing.
     ///
     /// This should only be executed inside a transactional context.
-    fn truncate_to_height(&mut self, max_height: BlockHeight) -> Result<BlockHeight, Self::Error> {
+    fn truncate_to_height(
+        &mut self,
+        max_height: BlockHeight,
+    ) -> Result<BlockHeight, <Self as WalletRead>::Error> {
         let truncation_height = {
-            // This is the intersection of all the checkpoint heights from the sapling and orchard tree.
+            // This is the intersection of the checkpoint heights from the sapling and orchard trees,
+            // limited to heights the ironwood tree can also be truncated to.
             let mut checkpoint_heights = BTreeSet::new();
             self.sapling_tree.store().for_each_checkpoint(
                 self.sapling_tree.store().checkpoint_count()?,
@@ -983,10 +1342,28 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                     },
                 )?;
 
+                let mut ironwood_checkpoint_heights = BTreeSet::new();
+                self.ironwood_tree.store().for_each_checkpoint(
+                    self.ironwood_tree.store().checkpoint_count()?,
+                    |height, _| {
+                        ironwood_checkpoint_heights.insert(u32::from(*height));
+                        Ok(())
+                    },
+                )?;
+
                 checkpoint_heights = checkpoint_heights
                     .intersection(&orchard_checkpoint_heights)
                     .copied()
                     .collect();
+                // Wallets saved before Ironwood support have no Ironwood checkpoints, so also
+                // accept heights with no Ironwood checkpoint above them.
+                checkpoint_heights.retain(|height| {
+                    ironwood_checkpoint_heights.contains(height)
+                        || ironwood_checkpoint_heights
+                            .range(*height..)
+                            .next()
+                            .is_none()
+                });
             }
             // All the checkpoints that are greater than the truncation height
             let over = checkpoint_heights.split_off(&(u32::from(max_height + 1)));
@@ -1054,6 +1431,19 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             self.with_orchard_tree_mut(|tree| {
                 tree.truncate_to_checkpoint(&truncation_height).map(|_| ())
             })?;
+            // Without a checkpoint at the truncation height, the Ironwood tree has none above it
+            // and is left as is.
+            #[cfg(feature = "orchard")]
+            if self
+                .ironwood_tree
+                .store()
+                .get_checkpoint(&truncation_height)?
+                .is_some()
+            {
+                self.with_ironwood_tree_mut(|tree| {
+                    tree.truncate_to_checkpoint(&truncation_height).map(|_| ())
+                })?;
+            }
 
             // Do not delete sent notes; this can contain data that is not recoverable
             // from the chain. Wallets must continue to operate correctly in the
@@ -1072,15 +1462,15 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         Ok(truncation_height)
     }
 
-    fn truncate_to_chain_state(&mut self, _chain_state: ChainState) -> Result<(), Self::Error> {
+    fn truncate_to_chain_state(&mut self, _chain_state: ChainState) -> Result<(), <Self as WalletRead>::Error> {
         todo!()
     }
 
     fn rewind_to_chain_state(
         &mut self,
         _chain_state: ChainState,
-        _reset_account_birthdays: HashSet<Self::AccountId>,
-    ) -> Result<(), RewindError<Self::AccountId, Self::Error>> {
+        _reset_account_birthdays: HashSet<<Self as WalletRead>::AccountId>,
+    ) -> Result<(), RewindError<<Self as WalletRead>::AccountId, <Self as WalletRead>::Error>> {
         todo!()
     }
 
@@ -1091,7 +1481,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         _account_index: zip32::AccountId,
         _birthday: &AccountBirthday,
         _key_source: Option<&str>,
-    ) -> Result<(Self::Account, UnifiedSpendingKey), Self::Error> {
+    ) -> Result<(Self::Account, UnifiedSpendingKey), <Self as WalletRead>::Error> {
         unimplemented!(
             "Memwallet does not support adding accounts from seed phrases. 
 Instead derive the ufvk in the calling code and import it using `import_account_ufvk`"
@@ -1105,7 +1495,7 @@ Instead derive the ufvk in the calling code and import it using `import_account_
         birthday: &AccountBirthday,
         purpose: AccountPurpose,
         key_source: Option<&str>,
-    ) -> Result<Self::Account, Self::Error> {
+    ) -> Result<Self::Account, <Self as WalletRead>::Error> {
         tracing::debug!("import_account_ufvk");
         let (_id, account) = self.add_account(
             account_name,
@@ -1121,8 +1511,8 @@ Instead derive the ufvk in the calling code and import it using `import_account_
 
     fn store_transactions_to_be_sent(
         &mut self,
-        transactions: &[SentTransaction<Self::AccountId>],
-    ) -> Result<(), Self::Error> {
+        transactions: &[SentTransaction<<Self as WalletRead>::AccountId>],
+    ) -> Result<(), <Self as WalletRead>::Error> {
         tracing::debug!("store_transactions_to_be_sent");
         for sent_tx in transactions {
             self.tx_table.put_tx_data(
@@ -1159,17 +1549,43 @@ Instead derive the ufvk in the calling code and import it using `import_account_
                 #[cfg(not(feature = "orchard"))]
                 panic!("Sent a transaction with Orchard Actions without `orchard` enabled?");
             }
+            // Mark ironwood notes as spent
+            if let Some(_bundle) = sent_tx.tx().ironwood_bundle() {
+                #[cfg(feature = "orchard")]
+                {
+                    detectable_via_scanning = true;
+                    for action in _bundle.actions() {
+                        match self
+                            .mark_ironwood_note_spent(*action.nullifier(), sent_tx.tx().txid())
+                        {
+                            Ok(()) => {}
+                            Err(Error::NoteNotFound) => {
+                                // This is expected as some of the actions will be new outputs we don't have notes for
+                                // The ones we do recognize will be marked as spent
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+
+                #[cfg(not(feature = "orchard"))]
+                panic!("Sent a transaction with Ironwood Actions without `orchard` enabled?");
+            }
             // Mark transparent UTXOs as spent
             #[cfg(feature = "transparent-inputs")]
             for utxo_outpoint in sent_tx.utxos_spent() {
                 self.mark_transparent_output_spent(&sent_tx.tx().txid(), utxo_outpoint)?;
             }
 
+            // Unlock any outputs that were locked for this transaction, since the spend
+            // records now prevent them from being selected by subsequent proposals.
+            self.unlock_outputs_spent_in(sent_tx.tx().txid());
+
             for output in sent_tx.outputs() {
                 self.sent_notes.insert_sent_output(sent_tx, output);
 
                 match output.recipient() {
-                    Recipient::InternalAccount { .. } => {
+                    Recipient::InternalShielded { .. } => {
                         self.received_notes.insert_received_note(
                             ReceivedNote::from_sent_tx_output(sent_tx.tx().txid(), output)?,
                         );
@@ -1217,7 +1633,7 @@ Instead derive the ufvk in the calling code and import it using `import_account_
         &mut self,
         txid: TxId,
         status: TransactionStatus,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), <Self as WalletRead>::Error> {
         tracing::debug!("set_transaction_status");
         self.tx_table.set_transaction_status(&txid, status)
     }
@@ -1225,9 +1641,9 @@ Instead derive the ufvk in the calling code and import it using `import_account_
     #[cfg(feature = "transparent-inputs")]
     fn reserve_next_n_ephemeral_addresses(
         &mut self,
-        account_id: Self::AccountId,
+        account_id: <Self as WalletRead>::AccountId,
         n: usize,
-    ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, Self::Error> {
+    ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error> {
         use zcash_keys::keys::AddressGenerationError;
         // TODO: We need to implement first_unsafe_index to make sure we dont violate gap invarient
 
@@ -1256,16 +1672,16 @@ Instead derive the ufvk in the calling code and import it using `import_account_
                 ),
             )
         } else {
-            Err(Self::Error::AccountUnknown(account_id))
+            Err(<Self as WalletRead>::Error::AccountUnknown(account_id))
         }
     }
 
     fn get_address_for_index(
         &mut self,
-        _account: Self::AccountId,
+        _account: <Self as WalletRead>::AccountId,
         _diversifier_index: DiversifierIndex,
         _request: UnifiedAddressRequest,
-    ) -> Result<Option<UnifiedAddress>, Self::Error> {
+    ) -> Result<Option<UnifiedAddress>, <Self as WalletRead>::Error> {
         todo!()
     }
 
@@ -1274,25 +1690,33 @@ Instead derive the ufvk in the calling code and import it using `import_account_
         &mut self,
         _request: TransactionsInvolvingAddress,
         _as_of_height: BlockHeight,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        todo!()
+    }
+
+    fn prune_scan_queue_below(
+        &mut self,
+        _height: BlockHeight,
+        _retain_with_priority: Option<ScanPriority>,
+    ) -> Result<u64, <Self as WalletRead>::Error> {
         todo!()
     }
 
     #[cfg(feature = "transparent-key-import")]
     fn import_standalone_transparent_pubkey(
         &mut self,
-        _account: Self::AccountId,
+        _account: <Self as WalletRead>::AccountId,
         _pubkey: secp256k1::PublicKey,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), <Self as WalletRead>::Error> {
         todo!()
     }
 
     #[cfg(feature = "transparent-key-import")]
     fn import_standalone_transparent_script(
         &mut self,
-        _account: Self::AccountId,
+        _account: <Self as WalletRead>::AccountId,
         _script: zcash_script::script::Redeem,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), <Self as WalletRead>::Error> {
         todo!()
     }
 }
@@ -1304,7 +1728,6 @@ fn range_from(i: u32, n: u32) -> Range<u32> {
     first..last
 }
 
-use zcash_client_backend::wallet::Note;
 use zcash_keys::address::Receiver;
 use zcash_keys::encoding::AddressCodec;
 #[cfg(feature = "orchard")]

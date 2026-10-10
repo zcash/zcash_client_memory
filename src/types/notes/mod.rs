@@ -20,16 +20,21 @@ mod serialization {
             Self {
                 tx_id: Some(note_id.txid().into()),
                 pool: match note_id.protocol() {
-                    zcash_protocol::ShieldedProtocol::Sapling => {
+                    zcash_protocol::ShieldedPool::Sapling => {
                         proto::PoolType::ShieldedSapling.into()
                     }
                     #[cfg(feature = "orchard")]
-                    zcash_protocol::ShieldedProtocol::Orchard => {
+                    zcash_protocol::ShieldedPool::Orchard => {
                         proto::PoolType::ShieldedOrchard.into()
                     }
+                    #[cfg(feature = "orchard")]
+                    zcash_protocol::ShieldedPool::Ironwood => {
+                        proto::PoolType::ShieldedIronwood.into()
+                    }
                     #[cfg(not(feature = "orchard"))]
-                    zcash_protocol::ShieldedProtocol::Orchard => panic!(
-                        "Attempting to deserialize orchard supporting wallet using library built without orchard feature"
+                    zcash_protocol::ShieldedPool::Orchard
+                    | zcash_protocol::ShieldedPool::Ironwood => panic!(
+                        "Attempting to deserialize orchard/ironwood supporting wallet using library built without orchard feature"
                     ),
                 },
                 output_index: u32::from(note_id.output_index()),
@@ -43,9 +48,11 @@ mod serialization {
             Ok(Self::new(
                 read_optional!(note_id.clone(), tx_id)?.try_into()?,
                 match note_id.pool() {
-                    proto::PoolType::ShieldedSapling => zcash_protocol::ShieldedProtocol::Sapling,
+                    proto::PoolType::ShieldedSapling => zcash_protocol::ShieldedPool::Sapling,
                     #[cfg(feature = "orchard")]
-                    proto::PoolType::ShieldedOrchard => zcash_protocol::ShieldedProtocol::Orchard,
+                    proto::PoolType::ShieldedOrchard => zcash_protocol::ShieldedPool::Orchard,
+                    #[cfg(feature = "orchard")]
+                    proto::PoolType::ShieldedIronwood => zcash_protocol::ShieldedPool::Ironwood,
                     _ => panic!("invalid pool"),
                 },
                 note_id.output_index.try_into()?,
@@ -73,15 +80,27 @@ mod serialization {
                     rho: None,
                 },
                 #[cfg(feature = "orchard")]
-                Note::Orchard(note) => Self {
-                    protocol: proto::ShieldedProtocol::Orchard.into(),
-                    recipient: note.recipient().to_raw_address_bytes().to_vec(),
-                    value: note.value().inner(),
-                    rseed: Some(proto::RSeed {
-                        rseed_type: None,
-                        payload: note.rseed().as_bytes().to_vec(),
-                    }),
-                    rho: Some(note.rho().to_bytes().to_vec()),
+                Note::Orchard { note, pool } => match pool {
+                    orchard::ValuePool::Orchard => Self {
+                        protocol: proto::ShieldedProtocol::Orchard.into(),
+                        recipient: note.recipient().to_raw_address_bytes().to_vec(),
+                        value: note.value().inner(),
+                        rseed: Some(proto::RSeed {
+                            rseed_type: None,
+                            payload: note.rseed().as_bytes().to_vec(),
+                        }),
+                        rho: Some(note.rho().to_bytes().to_vec()),
+                    },
+                    orchard::ValuePool::Ironwood => Self {
+                        protocol: proto::ShieldedProtocol::Ironwood.into(),
+                        recipient: note.recipient().to_raw_address_bytes().to_vec(),
+                        value: note.value().inner(),
+                        rseed: Some(proto::RSeed {
+                            rseed_type: None,
+                            payload: note.rseed().as_bytes().to_vec(),
+                        }),
+                        rho: Some(note.rho().to_bytes().to_vec()),
+                    },
                 },
             }
         }
@@ -125,7 +144,44 @@ mod serialization {
                         &rho,
                     )
                     .unwrap();
-                    Self::Orchard(orchard::Note::from_parts(recipient, value, rho, rseed).unwrap())
+                    Self::Orchard {
+                        note: orchard::Note::from_parts(
+                            recipient,
+                            value,
+                            rho,
+                            rseed,
+                            orchard::NoteVersion::V2,
+                        )
+                        .unwrap(),
+                        pool: orchard::ValuePool::Orchard,
+                    }
+                }
+                #[cfg(feature = "orchard")]
+                proto::ShieldedProtocol::Ironwood => {
+                    let recipient = orchard::Address::from_raw_address_bytes(
+                        &note.recipient.try_into().unwrap(),
+                    )
+                    .unwrap();
+                    let value = orchard::value::NoteValue::from_raw(note.value);
+                    let rho =
+                        orchard::note::Rho::from_bytes(&note.rho.unwrap().try_into().unwrap())
+                            .unwrap();
+                    let rseed = orchard::note::RandomSeed::from_bytes(
+                        note.rseed.unwrap().payload.try_into().unwrap(),
+                        &rho,
+                    )
+                    .unwrap();
+                    Self::Orchard {
+                        note: orchard::Note::from_parts(
+                            recipient,
+                            value,
+                            rho,
+                            rseed,
+                            orchard::NoteVersion::V3,
+                        )
+                        .unwrap(),
+                        pool: orchard::ValuePool::Ironwood,
+                    }
                 }
                 #[cfg(not(feature = "orchard"))]
                 _ => panic!("invalid protocol"),

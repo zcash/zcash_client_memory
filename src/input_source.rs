@@ -1,30 +1,37 @@
-use std::num::NonZeroU32;
+use std::{
+    cmp::Ordering,
+    num::NonZeroU32,
+};
+
+use shardtree::store::ShardStore;
 
 use zcash_client_backend::{
     data_api::{
         AccountMeta, InputSource, NoteFilter, PoolMeta, ReceivedNotes, TargetValue, WalletRead,
         wallet::{ConfirmationsPolicy, TargetHeight},
+        wallet::input_selection::LockFilter,
     },
-    wallet::NoteId,
+    wallet::{NoteId, OutputRef},
 };
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::{
-    ShieldedProtocol::{self, Sapling},
-    consensus::{self, BranchId},
+    PoolType,
+    ShieldedPool::{self, Sapling},
+    TxId,
+    consensus::{self, BlockHeight, BranchId},
     value::Zatoshis,
 };
 
 #[cfg(feature = "orchard")]
-use zcash_protocol::ShieldedProtocol::Orchard;
+use zcash_protocol::ShieldedPool::Orchard;
 
 #[cfg(feature = "transparent-inputs")]
 use {
     ::transparent::{address::TransparentAddress, bundle::OutPoint},
     zcash_client_backend::{
-        data_api::{TransactionStatus, TransparentOutputFilter},
+        data_api::{CoinbaseFilter, TransactionStatus},
         wallet::WalletTransparentOutput,
     },
-    zcash_protocol::consensus::BlockHeight,
 };
 
 use crate::{AccountId, MemoryWalletDb, error::Error, to_spendable_notes};
@@ -37,9 +44,10 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
     fn get_spendable_note(
         &self,
         txid: &zcash_primitives::transaction::TxId,
-        protocol: zcash_protocol::ShieldedProtocol,
+        protocol: zcash_protocol::ShieldedPool,
         index: u32,
         target_height: TargetHeight,
+        lock_filter: LockFilter<'_>,
     ) -> Result<
         Option<
             zcash_client_backend::wallet::ReceivedNote<
@@ -50,11 +58,17 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
         Self::Error,
     > {
         let note = self.received_notes.iter().find(|rn| {
-            &rn.txid == txid && rn.note.protocol() == protocol && rn.output_index == index
+            &rn.txid == txid && rn.note.pool() == protocol && rn.output_index == index
         });
 
         Ok(if let Some(note) = note {
-            if self.note_is_spent(note, target_height)? {
+            if self.note_is_spent(note, target_height)?
+                || !self.is_output_eligible_under_lock_filter(
+                    &OutputRef::from(note.note_id),
+                    target_height,
+                    lock_filter,
+                )
+            {
                 None
             } else {
                 let tx = self.tx_table.get_transaction(&note.txid);
@@ -96,14 +110,31 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
         })
     }
 
+    fn anchor_computable(
+        &self,
+        protocol: ShieldedPool,
+        height: BlockHeight,
+    ) -> Result<bool, Self::Error> {
+        Ok(match protocol {
+            ShieldedPool::Sapling => self.sapling_tree.store().get_checkpoint(&height)?.is_some(),
+            #[cfg(feature = "orchard")]
+            ShieldedPool::Orchard => self.orchard_tree.store().get_checkpoint(&height)?.is_some(),
+            #[cfg(not(feature = "orchard"))]
+            ShieldedPool::Orchard | ShieldedPool::Ironwood => false,
+            #[cfg(feature = "orchard")]
+            ShieldedPool::Ironwood => self.ironwood_tree.store().get_checkpoint(&height)?.is_some(),
+        })
+    }
+
     fn select_spendable_notes(
         &self,
         account: Self::AccountId,
         target_value: TargetValue,
-        sources: &[zcash_protocol::ShieldedProtocol],
+        sources: &[zcash_protocol::ShieldedPool],
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
         exclude: &[Self::NoteRef],
+        lock_filter: LockFilter<'_>,
     ) -> Result<zcash_client_backend::data_api::ReceivedNotes<Self::NoteRef>, Self::Error> {
         let sapling_eligible_notes = if sources.contains(&Sapling) {
             self.select_spendable_notes_from_pool(
@@ -113,6 +144,7 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
                 target_height,
                 confirmations_policy,
                 exclude,
+                lock_filter,
             )?
         } else {
             Vec::new()
@@ -127,6 +159,22 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
                 target_height,
                 confirmations_policy,
                 exclude,
+                lock_filter,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        #[cfg(feature = "orchard")]
+        let ironwood_eligible_notes = if sources.contains(&ShieldedPool::Ironwood) {
+            self.select_spendable_notes_from_pool(
+                account,
+                target_value,
+                &ShieldedPool::Ironwood,
+                target_height,
+                confirmations_policy,
+                exclude,
+                lock_filter,
             )?
         } else {
             Vec::new()
@@ -136,15 +184,192 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
             &sapling_eligible_notes,
             #[cfg(feature = "orchard")]
             &orchard_eligible_notes,
+            #[cfg(feature = "orchard")]
+            &ironwood_eligible_notes,
+        )
+    }
+
+    fn select_single_spendable_note(
+        &self,
+        account: Self::AccountId,
+        value: Zatoshis,
+        sources: &[zcash_protocol::ShieldedPool],
+        target_height: TargetHeight,
+        confirmations_policy: ConfirmationsPolicy,
+        exclude: &[Self::NoteRef],
+        lock_filter: LockFilter<'_>,
+    ) -> Result<ReceivedNotes<Self::NoteRef>, Self::Error> {
+        let birthday_height = match self.get_wallet_birthday()? {
+            Some(birthday) => birthday,
+            None => {
+                // the wallet birthday can only be unknown if there are no accounts in the wallet; in
+                // such a case, the wallet has no notes to spend.
+                return to_spendable_notes(
+                    &[],
+                    #[cfg(feature = "orchard")]
+                    &[],
+                    #[cfg(feature = "orchard")]
+                    &[],
+                );
+            }
+        };
+
+        // Sort by lock tier preference (if any), then by age, as in
+        // `select_spendable_notes_from_pool`.
+        let prefers_locked = match lock_filter {
+            LockFilter::Policy(policy) if policy.admits_locked() => Some(policy.prefers_locked()),
+            _ => None,
+        };
+
+        // Take the first covering note from the first pool in `sources` that has one.
+        for pool in sources {
+            match pool {
+                Sapling => {
+                    let mut eligible_notes = self
+                        .received_notes
+                        .iter()
+                        .filter(|note| note.account_id == account)
+                        .filter(|note| note.note.pool() == Sapling)
+                        .filter(|note| {
+                            self.note_is_spendable(
+                                note,
+                                birthday_height,
+                                target_height,
+                                confirmations_policy,
+                                exclude,
+                                lock_filter,
+                            )
+                            .unwrap()
+                        })
+                        .collect::<Vec<_>>();
+                    eligible_notes.sort_by(|a, b| {
+                        let a_locked = a
+                            .lock_expiry_height
+                            .is_some_and(|h| h >= BlockHeight::from(target_height));
+                        let b_locked = b
+                            .lock_expiry_height
+                            .is_some_and(|h| h >= BlockHeight::from(target_height));
+                        match prefers_locked {
+                            None => Ordering::Equal,
+                            Some(true) => b_locked.cmp(&a_locked),
+                            Some(false) => a_locked.cmp(&b_locked),
+                        }
+                        .then_with(|| a.commitment_tree_position.cmp(&b.commitment_tree_position))
+                    });
+                    if let Some(note) = eligible_notes
+                        .into_iter()
+                        .find(|note| note.note.value() >= value)
+                    {
+                        return to_spendable_notes(
+                            &[note],
+                            #[cfg(feature = "orchard")]
+                            &[],
+                            #[cfg(feature = "orchard")]
+                            &[],
+                        );
+                    }
+                }
+                #[cfg(feature = "orchard")]
+                Orchard => {
+                    let mut eligible_notes = self
+                        .received_notes
+                        .iter()
+                        .filter(|note| note.account_id == account)
+                        .filter(|note| note.note.pool() == Orchard)
+                        .filter(|note| {
+                            self.note_is_spendable(
+                                note,
+                                birthday_height,
+                                target_height,
+                                confirmations_policy,
+                                exclude,
+                                lock_filter,
+                            )
+                            .unwrap()
+                        })
+                        .collect::<Vec<_>>();
+                    eligible_notes.sort_by(|a, b| {
+                        let a_locked = a
+                            .lock_expiry_height
+                            .is_some_and(|h| h >= BlockHeight::from(target_height));
+                        let b_locked = b
+                            .lock_expiry_height
+                            .is_some_and(|h| h >= BlockHeight::from(target_height));
+                        match prefers_locked {
+                            None => Ordering::Equal,
+                            Some(true) => b_locked.cmp(&a_locked),
+                            Some(false) => a_locked.cmp(&b_locked),
+                        }
+                        .then_with(|| a.commitment_tree_position.cmp(&b.commitment_tree_position))
+                    });
+                    if let Some(note) = eligible_notes
+                        .into_iter()
+                        .find(|note| note.note.value() >= value)
+                    {
+                        return to_spendable_notes(&[], &[note], &[]);
+                    }
+                }
+                #[cfg(feature = "orchard")]
+                ShieldedPool::Ironwood => {
+                    let mut eligible_notes = self
+                        .received_notes
+                        .iter()
+                        .filter(|note| note.account_id == account)
+                        .filter(|note| note.note.pool() == ShieldedPool::Ironwood)
+                        .filter(|note| {
+                            self.note_is_spendable(
+                                note,
+                                birthday_height,
+                                target_height,
+                                confirmations_policy,
+                                exclude,
+                                lock_filter,
+                            )
+                            .unwrap()
+                        })
+                        .collect::<Vec<_>>();
+                    eligible_notes.sort_by(|a, b| {
+                        let a_locked = a
+                            .lock_expiry_height
+                            .is_some_and(|h| h >= BlockHeight::from(target_height));
+                        let b_locked = b
+                            .lock_expiry_height
+                            .is_some_and(|h| h >= BlockHeight::from(target_height));
+                        match prefers_locked {
+                            None => Ordering::Equal,
+                            Some(true) => b_locked.cmp(&a_locked),
+                            Some(false) => a_locked.cmp(&b_locked),
+                        }
+                        .then_with(|| a.commitment_tree_position.cmp(&b.commitment_tree_position))
+                    });
+                    if let Some(note) = eligible_notes
+                        .into_iter()
+                        .find(|note| note.note.value() >= value)
+                    {
+                        return to_spendable_notes(&[], &[], &[note]);
+                    }
+                }
+                #[cfg(not(feature = "orchard"))]
+                ShieldedPool::Orchard | ShieldedPool::Ironwood => {}
+            }
+        }
+
+        to_spendable_notes(
+            &[],
+            #[cfg(feature = "orchard")]
+            &[],
+            #[cfg(feature = "orchard")]
+            &[],
         )
     }
 
     fn select_unspent_notes(
         &self,
         _account: Self::AccountId,
-        _sources: &[ShieldedProtocol],
+        _sources: &[ShieldedPool],
         _target_height: TargetHeight,
         _exclude: &[Self::NoteRef],
+        _lock_filter: LockFilter<'_>,
     ) -> Result<ReceivedNotes<Self::NoteRef>, Self::Error> {
         unimplemented!()
     }
@@ -155,7 +380,8 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
         address: &TransparentAddress,
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
-        output_filter: TransparentOutputFilter,
+        output_filter: CoinbaseFilter,
+        lock_filter: LockFilter<'_>,
     ) -> Result<Vec<WalletTransparentOutput<AccountId>>, Self::Error> {
         // TODO: take into consideration coinbase maturity
         // See <https://github.com/zcash/librustzcash/issues/821>
@@ -165,16 +391,22 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
             .filter(|(_, txo)| txo.address == *address)
             .map(|(outpoint, txo)| (outpoint, txo, self.tx_table.get(&txo.transaction_id)))
             .filter(|(outpoint, _, _)| {
-                self.utxo_is_spendable(outpoint, target_height, confirmations_policy)
+                self.utxo_is_spendable(outpoint, target_height, confirmations_policy, lock_filter)
                     .unwrap_or(false)
             })
             .filter(|(_, _, tx)| match output_filter {
-                TransparentOutputFilter::All => true,
+                CoinbaseFilter::AllTransparentOutputs => true,
                 // Coinbase transactions have tx_index == 0. If tx_index is unknown
                 // (None), conservatively treat it as **non-coinbase**, matching the SQL
                 // implementation's IFNULL(tx_index, 1) == 0 behavior.
-                TransparentOutputFilter::CoinbaseOnly => {
+                CoinbaseFilter::CoinbaseOnly => {
                     tx.is_some_and(|tx| tx.tx_index().unwrap_or(1) == 0)
+                }
+                CoinbaseFilter::NonCoinbaseOnly => {
+                    // The complement of CoinbaseOnly: unknown tx_index defaults
+                    // to 1 (non-coinbase) to avoid false positives, so such
+                    // outputs are included.
+                    !tx.is_some_and(|tx| tx.tx_index().unwrap_or(1) == 0)
                 }
             })
             .filter_map(|(outpoint, txo, tx)| {
@@ -214,6 +446,7 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
         selector: &NoteFilter,
         target_height: TargetHeight,
         exclude: &[Self::NoteRef],
+        lock_filter: LockFilter<'_>,
     ) -> Result<AccountMeta, Self::Error> {
         let confirmations_policy = ConfirmationsPolicy::new_symmetrical(
             NonZeroU32::MIN,
@@ -222,41 +455,62 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
         );
 
         let sapling_pool_meta = self.spendable_notes_meta(
-            ShieldedProtocol::Sapling,
+            ShieldedPool::Sapling,
             account_id,
             selector,
             target_height,
             confirmations_policy,
             exclude,
+            lock_filter,
         )?;
 
         #[cfg(feature = "orchard")]
         let orchard_pool_meta = self.spendable_notes_meta(
-            ShieldedProtocol::Orchard,
+            ShieldedPool::Orchard,
             account_id,
             selector,
             target_height,
             confirmations_policy,
             exclude,
+            lock_filter,
         )?;
         #[cfg(not(feature = "orchard"))]
         let orchard_pool_meta = None;
 
-        Ok(AccountMeta::new(sapling_pool_meta, orchard_pool_meta))
+        #[cfg(feature = "orchard")]
+        let ironwood_pool_meta = self.spendable_notes_meta(
+            ShieldedPool::Ironwood,
+            account_id,
+            selector,
+            target_height,
+            confirmations_policy,
+            exclude,
+            lock_filter,
+        )?;
+        #[cfg(not(feature = "orchard"))]
+        let ironwood_pool_meta = None;
+
+        Ok(AccountMeta::new(
+            sapling_pool_meta,
+            orchard_pool_meta,
+            ironwood_pool_meta,
+        ))
     }
 }
 
 impl<P: consensus::Parameters> MemoryWalletDb<P> {
     // Select the spendable notes to cover the given target value considering only a single pool
     // Returns the notes sorted oldest to newest
+    #[allow(clippy::too_many_arguments)]
     fn select_spendable_notes_from_pool(
         &self,
         account: AccountId,
         target_value: TargetValue,
-        pool: &zcash_protocol::ShieldedProtocol,
+        pool: &zcash_protocol::ShieldedPool,
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
         exclude: &[NoteId],
+        lock_filter: LockFilter<'_>,
     ) -> Result<Vec<&crate::ReceivedNote>, Error> {
         let birthday_height = match self.get_wallet_birthday()? {
             Some(birthday) => birthday,
@@ -271,7 +525,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .received_notes
             .iter()
             .filter(|note| note.account_id == account)
-            .filter(|note| note.note.protocol() == *pool)
+            .filter(|note| note.note.pool() == *pool)
             .filter(|note| {
                 self.note_is_spendable(
                     note,
@@ -279,13 +533,34 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     target_height,
                     confirmations_policy,
                     exclude,
+                    lock_filter,
                 )
                 .unwrap()
             })
             .collect::<Vec<_>>();
 
-        // sort by oldest first (use location in commitment tree since this gives a total order)
-        eligible_notes.sort_by_key(|a| a.commitment_tree_position);
+        // Sort by lock tier preference (if any), then by age. A `LockFilter::Policy` with
+        // `PreferUnlocked` orders unlocked notes before locked notes; one with `PreferLocked`
+        // orders locked notes before unlocked notes. Age is the note's commitment tree position,
+        // which gives a strict chain order.
+        let prefers_locked = match lock_filter {
+            LockFilter::Policy(policy) if policy.admits_locked() => Some(policy.prefers_locked()),
+            _ => None,
+        };
+        eligible_notes.sort_by(|a, b| {
+            let a_locked = a
+                .lock_expiry_height
+                .is_some_and(|h| h >= BlockHeight::from(target_height));
+            let b_locked = b
+                .lock_expiry_height
+                .is_some_and(|h| h >= BlockHeight::from(target_height));
+            match prefers_locked {
+                None => Ordering::Equal,
+                Some(true) => b_locked.cmp(&a_locked), // locked first
+                Some(false) => a_locked.cmp(&b_locked), // unlocked first
+            }
+            .then_with(|| a.commitment_tree_position.cmp(&b.commitment_tree_position))
+        });
 
         // now take notes until we have enough to cover the target value
         let mut value_acc = Zatoshis::ZERO;
@@ -310,6 +585,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         outpoint: &OutPoint,
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
+        lock_filter: LockFilter<'_>,
     ) -> Result<bool, Error> {
         let confirmed_height =
             BlockHeight::from(target_height) - u32::from(confirmations_policy.trusted());
@@ -320,8 +596,12 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         if let Some(tx) = self.tx_table.get(&utxo.transaction_id) {
             Ok(
                 tx.is_mined_or_unexpired_at(confirmed_height) // tx that created it is mined
-                && !self.utxo_is_spent(outpoint, target_height)?, // not spent
-            )
+                && !self.utxo_is_spent(outpoint, target_height)? // not spent
+                && self.is_output_eligible_under_lock_filter(
+                    &OutputRef::new(TxId::from_bytes(*outpoint.hash()), PoolType::Transparent, outpoint.n()),
+                    target_height,
+                    lock_filter,
+                ))
         } else {
             Ok(false)
         }
@@ -358,14 +638,16 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         Ok(spent)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spendable_notes_meta(
         &self,
-        protocol: ShieldedProtocol,
+        protocol: ShieldedPool,
         account: AccountId,
         filter: &NoteFilter,
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
         exclude: &[NoteId],
+        lock_filter: LockFilter<'_>,
     ) -> Result<Option<PoolMeta>, Error> {
         let birthday_height = match self.get_wallet_birthday()? {
             Some(birthday) => birthday,
@@ -377,7 +659,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .received_notes
             .iter()
             .filter(|note| note.account_id == account)
-            .filter(|note| note.note.protocol() == protocol)
+            .filter(|note| note.note.pool() == protocol)
             .filter(|note| {
                 self.note_is_spendable(
                     note,
@@ -385,6 +667,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     target_height,
                     confirmations_policy,
                     exclude,
+                    lock_filter,
                 )
                 .expect("note account & transaction are known to the wallet")
             })

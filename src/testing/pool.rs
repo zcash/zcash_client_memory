@@ -9,6 +9,10 @@ mod sapling;
 #[cfg(feature = "orchard")]
 mod orchard;
 
+#[cfg(test)]
+#[cfg(feature = "orchard")]
+mod ironwood;
+
 pub(crate) fn send_single_step_proposed_transfer<T: ShieldedPoolTester>() {
     zcash_client_backend::data_api::testing::pool::send_single_step_proposed_transfer::<T>(
         TestMemDbFactory::new(),
@@ -107,6 +111,13 @@ pub(crate) fn external_address_change_spends_detected_in_restore_from_seed<
 #[allow(dead_code)]
 pub(crate) fn zip317_spend<T: ShieldedPoolTester>() {
     zcash_client_backend::data_api::testing::pool::zip317_spend::<T, _>(
+        TestMemDbFactory::new(),
+        MemBlockCache::new(),
+    )
+}
+
+pub(crate) fn single_note_selection_honors_lock_tier_preference<T: ShieldedPoolTester>() {
+    zcash_client_backend::data_api::testing::pool::locking::single_note_selection_honors_lock_tier_preference::<T>(
         TestMemDbFactory::new(),
         MemBlockCache::new(),
     )

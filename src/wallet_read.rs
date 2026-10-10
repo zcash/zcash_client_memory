@@ -12,6 +12,7 @@ use zcash_client_backend::data_api::{
     error::FindAccountForAddressError,
     scanning::ScanRange,
     wallet::{ConfirmationsPolicy, TargetHeight},
+    wallet::input_selection::LockFilter,
 };
 #[cfg(feature = "transparent-inputs")]
 use zcash_client_backend::data_api::{TransparentBalances, TransparentKeyOrigin};
@@ -21,12 +22,12 @@ use zcash_client_backend::{
         TransactionDataRequest, TransactionStatus, scanning::ScanPriority,
     },
     keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey},
-    wallet::NoteId,
+    wallet::{NoteId, OutputRef},
 };
 use zcash_keys::{address::UnifiedAddress, keys::UnifiedIncomingViewingKey};
 use zcash_primitives::{
     block::BlockHash,
-    transaction::{Transaction, TransactionData, TxId},
+    transaction::{Transaction, TransactionData, TxId, TxVersion},
 };
 use zcash_protocol::{
     PoolType,
@@ -192,6 +193,15 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             .min())
     }
 
+    fn get_wallet_recover_until(&self) -> Result<Option<BlockHeight>, Self::Error> {
+        tracing::debug!("get_wallet_recover_until");
+        Ok(self
+            .accounts
+            .values()
+            .filter_map(|account| account.birthday().recover_until())
+            .max())
+    }
+
     fn get_wallet_summary(
         &self,
         confirmations_policy: ConfirmationsPolicy,
@@ -248,6 +258,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
 
             // Given a note update the balance for the account
             // This includes determining if it is change, spendable, etc
+            let is_locked = self.is_output_locked_at(&OutputRef::from(note.note_id), target_height);
             let update_balance_with_note = |b: &mut Balance| -> Result<(), Error> {
                 match (
                     self.note_is_pending(note, target_height, confirmations_policy)?,
@@ -255,6 +266,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 ) {
                     (true, true) => b.add_pending_change_value(note.note.value()),
                     (true, false) => b.add_pending_spendable_value(note.note.value()),
+                    (false, _) if is_locked => b.add_locked_value(note.note.value()),
                     (false, _) => b.add_spendable_value(note.note.value()),
                 }?;
                 Ok(())
@@ -267,19 +279,61 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 PoolType::ORCHARD => {
                     account_balance.with_orchard_balance_mut(update_balance_with_note)?;
                 }
+                #[cfg(feature = "orchard")]
+                PoolType::IRONWOOD => {
+                    account_balance.with_ironwood_balance_mut(update_balance_with_note)?;
+                }
                 _ => unimplemented!("Unknown pool type"),
             }
         }
 
         #[cfg(feature = "transparent-inputs")]
         for (account, balance) in account_balances.iter_mut() {
-            let transparent_balances =
-                self.get_transparent_balances(*account, target_height, confirmations_policy)?;
-            for (_, (_, bal)) in transparent_balances.into_iter() {
-                balance.with_unshielded_balance_mut(|b: &mut Balance| -> Result<(), Error> {
-                    *b = (*b + bal)?;
-                    Ok(())
-                })?;
+            for (outpoint, txo) in self.transparent_received_outputs.iter().filter(|(_, txo)| {
+                self.find_account_for_transparent_address(&txo.address)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|id| id == *account)
+            }) {
+                let output_ref = OutputRef::new(
+                    TxId::from_bytes(*outpoint.hash()),
+                    PoolType::Transparent,
+                    outpoint.n(),
+                );
+                let is_spendable = self.utxo_is_spendable(
+                    outpoint,
+                    target_height,
+                    confirmations_policy,
+                    LockFilter::Unfiltered,
+                )?;
+                let is_locked = self.is_output_locked_at(&output_ref, target_height);
+                if is_spendable {
+                    let is_coinbase = self
+                        .tx_table
+                        .get(&txo.transaction_id)
+                        .and_then(|tx| tx.tx_index())
+                        .is_some_and(|idx| idx == 0);
+
+                    let value = txo.txout.value();
+                    if is_coinbase {
+                        if is_locked {
+                            balance.with_unshielded_coinbase_balance_mut(|b| {
+                                b.add_locked_value(value)
+                            })?;
+                        } else {
+                            balance.with_unshielded_coinbase_balance_mut(|b| {
+                                b.add_spendable_value(value)
+                            })?;
+                        }
+                    } else if is_locked {
+                        balance
+                            .with_unshielded_regular_balance_mut(|b| b.add_locked_value(value))?;
+                    } else {
+                        balance.with_unshielded_regular_balance_mut(|b| {
+                            b.add_spendable_value(value)
+                        })?;
+                    }
+                }
             }
         }
 
@@ -298,7 +352,15 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             .map(|s| s.root_addr().index())
             .unwrap_or(0);
 
-        // Treat Sapling and Orchard outputs as having the same cost to scan.
+        #[cfg(feature = "orchard")]
+        let next_ironwood_subtree_index = self
+            .ironwood_tree
+            .store()
+            .last_shard()?
+            .map(|s| s.root_addr().index())
+            .unwrap_or(0);
+
+        // Treat Sapling, Orchard, and Ironwood outputs as having the same cost to scan.
         let sapling_scan_progress =
             self.sapling_scan_progress(&birthday_height, &fully_scanned_height, &chain_tip_height)?;
         #[cfg(feature = "orchard")]
@@ -306,6 +368,14 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             self.orchard_scan_progress(&birthday_height, &fully_scanned_height, &chain_tip_height)?;
         #[cfg(not(feature = "orchard"))]
         let orchard_scan_progress: Option<Ratio<u64>> = None;
+        #[cfg(feature = "orchard")]
+        let ironwood_scan_progress = self.ironwood_scan_progress(
+            &birthday_height,
+            &fully_scanned_height,
+            &chain_tip_height,
+        )?;
+        #[cfg(not(feature = "orchard"))]
+        let ironwood_scan_progress: Option<Ratio<u64>> = None;
 
         let scan_progress = sapling_scan_progress
             .zip(orchard_scan_progress)
@@ -317,6 +387,16 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             })
             .or(sapling_scan_progress)
             .or(orchard_scan_progress);
+        let scan_progress = scan_progress
+            .zip(ironwood_scan_progress)
+            .map(|(p, i)| {
+                Ratio::new(
+                    p.numerator() + i.numerator(),
+                    p.denominator() + i.denominator(),
+                )
+            })
+            .or(scan_progress)
+            .or(ironwood_scan_progress);
 
         // TODO: This won't work
         let scan_progress = Progress::new(scan_progress.unwrap(), Some(Ratio::new(0, 0)));
@@ -329,6 +409,8 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             next_sapling_subtree_index,
             #[cfg(feature = "orchard")]
             next_orchard_subtree_index,
+            #[cfg(feature = "orchard")]
+            next_ironwood_subtree_index,
         );
         Ok(Some(summary))
     }
@@ -362,6 +444,8 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 sapling_commitment_tree_size,
                 #[cfg(feature = "orchard")]
                 orchard_commitment_tree_size,
+                #[cfg(feature = "orchard")]
+                ironwood_commitment_tree_size,
                 ..
             } = block;
             // TODO: Deal with legacy sapling trees
@@ -371,6 +455,8 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 *sapling_commitment_tree_size,
                 #[cfg(feature = "orchard")]
                 *orchard_commitment_tree_size,
+                #[cfg(feature = "orchard")]
+                *ironwood_commitment_tree_size,
             )
         }))
     }
@@ -460,11 +546,22 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             #[cfg(not(feature = "orchard"))]
             let orchard_anchor_height: Option<BlockHeight> = None;
 
+            #[cfg(feature = "orchard")]
+            let ironwood_anchor_height =
+                self.get_ironwood_max_checkpointed_height(chain_tip_height, min_confirmations)?;
+            #[cfg(not(feature = "orchard"))]
+            let ironwood_anchor_height: Option<BlockHeight> = None;
+
             let anchor_height = sapling_anchor_height
                 .zip(orchard_anchor_height)
                 .map(|(s, o)| std::cmp::min(s, o))
                 .or(sapling_anchor_height)
                 .or(orchard_anchor_height);
+            let anchor_height = anchor_height
+                .zip(ironwood_anchor_height)
+                .map(|(a, i)| std::cmp::min(a, i))
+                .or(anchor_height)
+                .or(ironwood_anchor_height);
 
             Ok(anchor_height.map(|h| (TargetHeight::from(chain_tip_height + 1), h)))
         } else {
@@ -543,22 +640,41 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
 
                 let expiry_height = tx_data.expiry_height();
                 if expiry_height > BlockHeight::from(0) {
-                    Ok(TransactionData::from_parts(
-                        tx_data.version(),
-                        BranchId::for_height(&self.params, expiry_height),
-                        tx_data.lock_time(),
-                        expiry_height,
-                        #[cfg(all(
-                            any(zcash_unstable = "nu7", zcash_unstable = "zfuture"),
-                            feature = "zip-233"
-                        ))]
-                        tx_data.zip233_amount(),
-                        tx_data.transparent_bundle().cloned(),
-                        tx_data.sprout_bundle().cloned(),
-                        tx_data.sapling_bundle().cloned(),
-                        tx_data.orchard_bundle().cloned(),
-                    )
-                        .freeze()?)
+                    match tx_data.version() {
+                        // `from_parts` has no Ironwood bundle, so v6 transactions are rebuilt
+                        // with `from_parts_v6`.
+                        TxVersion::V6 => Ok(TransactionData::from_parts_v6(
+                            BranchId::for_height(&self.params, expiry_height),
+                            tx_data.lock_time(),
+                            expiry_height,
+                            #[cfg(all(
+                                any(zcash_unstable = "nu7", zcash_unstable = "zfuture"),
+                                feature = "zip-233"
+                            ))]
+                            tx_data.zip233_amount(),
+                            tx_data.transparent_bundle().cloned(),
+                            tx_data.sapling_bundle().cloned(),
+                            tx_data.orchard_bundle().cloned(),
+                            tx_data.ironwood_bundle().cloned(),
+                        )
+                        .freeze()?),
+                        version => Ok(TransactionData::from_parts(
+                            version,
+                            BranchId::for_height(&self.params, expiry_height),
+                            tx_data.lock_time(),
+                            expiry_height,
+                            #[cfg(all(
+                                any(zcash_unstable = "nu7", zcash_unstable = "zfuture"),
+                                feature = "zip-233"
+                            ))]
+                            tx_data.zip233_amount(),
+                            tx_data.transparent_bundle().cloned(),
+                            tx_data.sprout_bundle().cloned(),
+                            tx_data.sapling_bundle().cloned(),
+                            tx_data.orchard_bundle().cloned(),
+                        )
+                        .freeze()?),
+                    }
                 } else {
                     Err(Self::Error::CorruptedData(
                         "Consensus branch ID not known, cannot parse this transaction until it is mined"
@@ -619,6 +735,42 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 .filter_map(|(account_id, _, nf)| {
                     // find any tx we know of that spends this nullifier and if so require that it is unmined or expired
                     if let Some((height, tx_index)) = self.nullifiers.get(&Nullifier::Orchard(nf)) {
+                        if let Some(spending_tx) =
+                            self.tx_table.get_by_height_and_index(*height, *tx_index)
+                        {
+                            if matches!(spending_tx.status(), TransactionStatus::Mined(_))
+                                || spending_tx.expiry_height().is_none()
+                            {
+                                None
+                            } else {
+                                Some((account_id, nf))
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some((account_id, nf))
+                    }
+                })
+                .collect(),
+        })
+    }
+
+    #[cfg(feature = "orchard")]
+    fn get_ironwood_nullifiers(
+        &self,
+        query: NullifierQuery,
+    ) -> Result<Vec<(Self::AccountId, orchard::note::Nullifier)>, Self::Error> {
+        tracing::debug!("get_ironwood_nullifiers");
+        let nullifiers = self.received_notes.get_ironwood_nullifiers();
+        Ok(match query {
+            NullifierQuery::All => nullifiers
+                .map(|(account_id, _, nf)| (account_id, nf))
+                .collect(),
+            NullifierQuery::Unspent => nullifiers
+                .filter_map(|(account_id, _, nf)| {
+                    // find any tx we know of that spends this nullifier and if so require that it is unmined or expired
+                    if let Some((height, tx_index)) = self.nullifiers.get(&Nullifier::Ironwood(nf)) {
                         if let Some(spending_tx) =
                             self.tx_table.get_by_height_and_index(*height, *tx_index)
                         {
@@ -706,7 +858,19 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 false
             }
         }) {
-            if self.utxo_is_spendable(outpoint, target_height, confirmations_policy)? {
+            let output_ref = OutputRef::new(
+                TxId::from_bytes(*outpoint.hash()),
+                PoolType::Transparent,
+                outpoint.n(),
+            );
+            let is_spendable = self.utxo_is_spendable(
+                outpoint,
+                target_height,
+                confirmations_policy,
+                LockFilter::Unfiltered,
+            )?;
+            let is_locked = self.is_output_locked_at(&output_ref, target_height);
+            if is_spendable {
                 let address = txo.address;
                 let key_origin = TransparentKeyOrigin::Derived {
                     scope: txo.key_scope,
@@ -715,7 +879,11 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                     .entry(address)
                     .or_insert((key_origin, Balance::ZERO));
 
-                entry.1.add_spendable_value(txo.txout.value())?;
+                if is_locked {
+                    entry.1.add_locked_value(txo.txout.value())?;
+                } else {
+                    entry.1.add_spendable_value(txo.txout.value())?;
+                }
             }
         }
 
@@ -801,5 +969,53 @@ fn seed_matches_derived_account<P: consensus::Parameters>(
         )))
     } else {
         Ok(seed_fingerprint_match && uivk_match)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zcash_client_backend::data_api::{
+        AccountBirthday, AccountPurpose, WalletRead, WalletWrite,
+    };
+    use zcash_keys::keys::UnifiedSpendingKey;
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::consensus::Network;
+
+    use crate::MemoryWalletDb;
+
+    #[test]
+    fn get_wallet_recover_until_is_max_across_accounts() {
+        let network = Network::TestNetwork;
+        let mut wallet = MemoryWalletDb::new(network, 100);
+        let ufvk = |seed: u8| {
+            UnifiedSpendingKey::from_seed(&network, &[seed; 32], zip32::AccountId::ZERO)
+                .unwrap()
+                .to_unified_full_viewing_key()
+        };
+
+        // An account with no recovery horizon.
+        let birthday = AccountBirthday::from_sapling_activation(&network, BlockHash([0; 32]));
+        wallet
+            .import_account_ufvk("a", &ufvk(0), &birthday, AccountPurpose::ViewOnly, None)
+            .unwrap();
+        assert_eq!(wallet.get_wallet_recover_until().unwrap(), None);
+
+        // An account that is recovering up to `recover_until`.
+        let recover_until = birthday.height() + 100;
+        let recovering_birthday =
+            AccountBirthday::from_parts(birthday.prior_chain_state().clone(), Some(recover_until));
+        wallet
+            .import_account_ufvk(
+                "b",
+                &ufvk(1),
+                &recovering_birthday,
+                AccountPurpose::ViewOnly,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            wallet.get_wallet_recover_until().unwrap(),
+            Some(recover_until)
+        );
     }
 }

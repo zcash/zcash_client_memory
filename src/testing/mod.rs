@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::convert::{Infallible, identity};
 use std::fmt::Debug;
 
@@ -5,6 +6,7 @@ use zcash_client_backend::data_api::testing::CacheInsertionResult;
 use zcash_client_backend::{
     data_api::{
         OutputOfSentTx, SAPLING_SHARD_HEIGHT, WalletTest,
+        anchor_retention::AnchorRetentionInterval,
         testing::{DataStoreFactory, Reset, TestCache, TestState},
     },
     proto::compact_formats::CompactBlock,
@@ -12,7 +14,7 @@ use zcash_client_backend::{
 };
 use zcash_keys::address::Address;
 use zcash_protocol::{
-    ShieldedProtocol, TxId,
+    ShieldedPool, TxId,
     consensus::BlockHeight,
     local_consensus::LocalNetwork,
     value::{ZatBalance, Zatoshis},
@@ -57,6 +59,7 @@ impl DataStoreFactory for TestMemDbFactory {
     fn new_data_store(
         &self,
         network: LocalNetwork,
+        _anchor_retention_interval: Option<AnchorRetentionInterval>,
         #[cfg(feature = "transparent-inputs")] _gap_limits: Option<GapLimits>,
     ) -> Result<Self::DataStore, Self::Error> {
         Ok(MemoryWalletDb::new(network, 100))
@@ -150,7 +153,7 @@ where
                             )),
                         )
                     }
-                    Recipient::InternalAccount { .. } => OutputOfSentTx::from_parts(
+                    Recipient::InternalShielded { .. } => OutputOfSentTx::from_parts(
                         note.value,
                         None,
                         #[cfg(feature = "transparent-inputs")]
@@ -196,12 +199,12 @@ where
 
     fn get_notes(
         &self,
-        protocol: zcash_protocol::ShieldedProtocol,
+        protocol: zcash_protocol::ShieldedPool,
     ) -> Result<Vec<ReceivedNote<NoteId, Note>>, Error> {
         Ok(self
             .received_notes
             .iter()
-            .filter(|rn| rn.note.protocol() == protocol)
+            .filter(|rn| rn.note.pool() == protocol)
             .cloned()
             .map(Into::into)
             .collect())
@@ -209,11 +212,7 @@ where
 
     /// Returns the note IDs for shielded notes sent by the wallet in a particular
     /// transaction.
-    fn get_sent_note_ids(
-        &self,
-        txid: &TxId,
-        protocol: ShieldedProtocol,
-    ) -> Result<Vec<NoteId>, Error> {
+    fn get_sent_note_ids(&self, txid: &TxId, protocol: ShieldedPool) -> Result<Vec<NoteId>, Error> {
         Ok(self
             .get_sent_notes()
             .keys()
@@ -316,17 +315,23 @@ where
                 ]
                 .into_iter()
                 .find_map(identity)
-                .ok_or(Error::Other(
-                    format!("Account id could not be found for tx: {}", txid).to_string(),
-                ))?;
+                .ok_or(Error::Other(format!(
+                    "Account id could not be found for tx: {txid}"
+                )))?;
 
+                // Balance gained is the total value of notes/outputs received by the wallet in
+                // this transaction, including change.
                 let balance_gained: u64 = received_notes
                     .iter()
                     .map(|note| note.note.value().into_u64())
                     .sum::<u64>()
                     + sent_txo_value;
 
-                let balance_lost: u64 = self // includes change
+                // Balance lost is the total value of notes/outputs spent by the wallet in this
+                // transaction. A change note is created by this wallet, so it is recorded in
+                // sent_notes and counts as spent; it is also recorded in received_notes, so it
+                // nets to zero in account_value_delta but appears in total_spent/total_received.
+                let balance_lost: u64 = self
                     .sent_notes
                     .iter()
                     .filter(|(note_id, _)| note_id.txid() == txid)
@@ -334,17 +339,59 @@ where
                     .sum::<u64>()
                     + tx.fee().map(u64::from).unwrap_or(0);
 
-                let is_shielding = {
-                    //All of the wallet-spent and wallet-received notes are consistent with a shielding transaction.
-                    // e.g. only transparent outputs are spend and only shielded notes are received
-                    spent_notes.is_empty() && !spent_utxos.is_empty()
-                        // The transaction contains at least one wallet-received note.
-                        && !received_notes.is_empty()
-                        // We do not know about any external outputs of the transaction.
-                        && sent_notes.is_empty()
-                };
+                // A shielding transaction spends transparent outputs and receives only shielded
+                // notes, with no external (non-change) outputs.
+                let is_shielding = spent_notes.is_empty()
+                    && !spent_utxos.is_empty()
+                    && !received_notes.is_empty()
+                    && sent_notes.is_empty();
 
                 let has_change = received_notes.iter().any(|note| note.is_change);
+
+                // Determine whether this is a pool-crossing transaction: a wallet-internal
+                // transfer between shielded pools. It is detected when every wallet-spent and
+                // wallet-received note/output is shielded, at least one note is spent, at least
+                // one output is received in a pool the account spent nothing from, and there are
+                // no external outputs.
+                let pool_crossing_value = {
+                    let spent_pools: BTreeSet<ShieldedPool> = spent_notes
+                        .iter()
+                        .map(|(note_id, _)| note_id.protocol())
+                        .collect();
+
+                    let received_pools: BTreeSet<ShieldedPool> = received_notes
+                        .iter()
+                        .map(|note| note.note_id.protocol())
+                        .collect();
+
+                    // A sent output is external unless the wallet received it back as change, as
+                    // in `zcash_client_sqlite`; `sent_notes` above omits external payments.
+                    let has_external_outputs = self
+                        .sent_notes
+                        .iter()
+                        .filter(|(note_id, _)| note_id.txid() == txid)
+                        .any(|(note_id, _)| {
+                            !self.received_notes.iter().any(|received_note| {
+                                SentNoteId::from(received_note.note_id) == *note_id
+                                    && received_note.is_change
+                            })
+                        });
+
+                    if !spent_pools.is_empty()
+                        && spent_utxos.is_empty()
+                        && received_pools.iter().any(|p| !spent_pools.contains(p))
+                        && !has_external_outputs
+                    {
+                        let crossing_value: u64 = received_notes
+                            .iter()
+                            .filter(|note| !spent_pools.contains(&note.note_id.protocol()))
+                            .map(|note| note.note.value().into_u64())
+                            .sum();
+                        Some(Zatoshis::from_u64(crossing_value)?)
+                    } else {
+                        None
+                    }
+                };
 
                 Ok(
                     zcash_client_backend::data_api::testing::TransactionSummary::from_parts(
@@ -363,6 +410,7 @@ where
                         0,            // Unimplemented: memo_count
                         false,        // Unimplemented: expired_unmined
                         is_shielding, // is_shielding
+                        pool_crossing_value,
                     ),
                 )
             })
@@ -377,12 +425,12 @@ where
 
     fn get_checkpoint_history(
         &self,
-        protocol: &ShieldedProtocol,
+        protocol: &ShieldedPool,
     ) -> Result<Vec<(BlockHeight, Option<incrementalmerkletree::Position>)>, Error> {
         let mut checkpoints = Vec::new();
 
         match protocol {
-            ShieldedProtocol::Sapling => {
+            ShieldedPool::Sapling => {
                 self.sapling_tree
                     .store()
                     .for_each_checkpoint(usize::MAX, |id, cp| {
@@ -391,8 +439,17 @@ where
                     })?;
             }
             #[cfg(feature = "orchard")]
-            ShieldedProtocol::Orchard => {
+            ShieldedPool::Orchard => {
                 self.orchard_tree
+                    .store()
+                    .for_each_checkpoint(usize::MAX, |id, cp| {
+                        checkpoints.push((*id, cp.position()));
+                        Ok(())
+                    })?;
+            }
+            #[cfg(feature = "orchard")]
+            ShieldedPool::Ironwood => {
+                self.ironwood_tree
                     .store()
                     .for_each_checkpoint(usize::MAX, |id, cp| {
                         checkpoints.push((*id, cp.position()));

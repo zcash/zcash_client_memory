@@ -25,19 +25,23 @@ use zcash_client_backend::{
         TransactionStatus, WalletRead,
         scanning::{ScanPriority, ScanRange},
         wallet::{ConfirmationsPolicy, TargetHeight},
+        wallet::input_selection::LockFilter,
     },
-    wallet::{NoteId, WalletSaplingOutput},
+    wallet::{LockOwner, NoteId, OutputRef, WalletSaplingOutput},
 };
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::{
-    ShieldedProtocol, TxId,
+    PoolType, ShieldedPool, TxId,
     consensus::{self, BlockHeight, NetworkUpgrade, TxIndex},
 };
 use zip32::{Scope, fingerprint::SeedFingerprint};
 
 #[cfg(feature = "orchard")]
-use zcash_client_backend::{data_api::ORCHARD_SHARD_HEIGHT, wallet::WalletOrchardOutput};
+use zcash_client_backend::{
+    data_api::{IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT},
+    wallet::{WalletIronwoodOutput, WalletOrchardOutput},
+};
 
 #[cfg(feature = "transparent-inputs")]
 use {
@@ -90,6 +94,16 @@ pub struct MemoryWalletDb<P: consensus::Parameters> {
     #[cfg(feature = "orchard")]
     /// Stores the block height corresponding to the last note commitment in a shard
     pub(crate) orchard_tree_shard_end_heights: BTreeMap<Address, BlockHeight>,
+    /// Ironwood commitment tree
+    #[cfg(feature = "orchard")]
+    pub(crate) ironwood_tree: ShardTree<
+        MemoryShardStore<orchard::tree::MerkleHashOrchard, BlockHeight>,
+        { IRONWOOD_SHARD_HEIGHT * 2 },
+        IRONWOOD_SHARD_HEIGHT,
+    >,
+    #[cfg(feature = "orchard")]
+    /// Stores the block height corresponding to the last note commitment in a shard
+    pub(crate) ironwood_tree_shard_end_heights: BTreeMap<Address, BlockHeight>,
 
     /// Transparent outputs received by the wallet
     pub(crate) transparent_received_outputs: TransparentReceivedOutputs,
@@ -109,10 +123,11 @@ impl<P: consensus::Parameters + PartialEq> PartialEq for MemoryWalletDb<P> {
     /// but does NOT compare the sapling_tree and orchard_tree fields.
     fn eq(&self, other: &Self) -> bool {
         #[cfg(feature = "orchard")]
-        let orchard_comparisons =
-            { self.orchard_tree_shard_end_heights == other.orchard_tree_shard_end_heights };
+        let orchard_ironwood_comparisons =
+            { self.orchard_tree_shard_end_heights == other.orchard_tree_shard_end_heights
+            && self.ironwood_tree_shard_end_heights == other.ironwood_tree_shard_end_heights };
         #[cfg(not(feature = "orchard"))]
-        let orchard_comparisons = true;
+        let orchard_ironwood_comparisons = true;
 
         #[cfg(feature = "transparent-inputs")]
         let transparent_comparisons = {
@@ -135,7 +150,7 @@ impl<P: consensus::Parameters + PartialEq> PartialEq for MemoryWalletDb<P> {
             && self.tx_locator == other.tx_locator
             && self.scan_queue == other.scan_queue
             && self.sapling_tree_shard_end_heights == other.sapling_tree_shard_end_heights
-            && orchard_comparisons
+            && orchard_ironwood_comparisons
             && transparent_comparisons
             && self.transaction_data_request_queue == other.transaction_data_request_queue
     }
@@ -153,6 +168,10 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             orchard_tree: ShardTree::new(MemoryShardStore::empty(), max_checkpoints),
             #[cfg(feature = "orchard")]
             orchard_tree_shard_end_heights: BTreeMap::new(),
+            #[cfg(feature = "orchard")]
+            ironwood_tree: ShardTree::new(MemoryShardStore::empty(), max_checkpoints),
+            #[cfg(feature = "orchard")]
+            ironwood_tree_shard_end_heights: BTreeMap::new(),
             tx_table: TransactionTable::new(),
             received_notes: ReceivedNoteTable::new(),
             sent_notes: SentNoteTable::new(),
@@ -214,6 +233,24 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     // `frontier` is the tree state at the start of the block. Together, this means
                     // there exists a prior block for which frontier is the tree state at the end of
                     // the block.
+                    id: birthday.height() - 1,
+                    marking: Marking::Reference,
+                },
+            )?;
+        }
+
+        // The Ironwood birthday frontier is usually empty, so checkpoint it even then to keep a
+        // checkpoint at `birthday.height() - 1` alongside the other trees.
+        #[cfg(feature = "orchard")]
+        {
+            let frontier = birthday.prior_chain_state().final_ironwood_tree();
+            tracing::debug!("Inserting Ironwood frontier into ShardTree: {:?}", frontier);
+            // The same subtraction invariant as for Sapling/Orchard applies here:
+            // `frontier` is the Ironwood tree state at the end of the block before
+            // `birthday.height()`.
+            self.ironwood_tree.insert_frontier(
+                frontier.clone(),
+                Retention::Checkpoint {
                     id: birthday.height() - 1,
                     marking: Marking::Reference,
                 },
@@ -386,6 +423,15 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             )?,
         );
 
+        #[cfg(feature = "orchard")]
+        funding_accounts.extend(
+            self.received_notes.detect_ironwood_spending_accounts(
+                tx.ironwood_bundle()
+                    .iter()
+                    .flat_map(|bundle| bundle.actions().iter().map(|action| action.nullifier())),
+            )?,
+        );
+
         Ok(funding_accounts)
     }
 
@@ -468,6 +514,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
         exclude: &[<MemoryWalletDb<P> as InputSource>::NoteRef],
+        lock_filter: LockFilter<'_>,
     ) -> Result<bool, Error> {
         let note_account = self
             .get_account(note.account_id())?
@@ -512,7 +559,179 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 }
                 None => false,
             }
-            && !exclude.contains(&note.note_id()))
+            && !exclude.contains(&note.note_id())
+            && self.is_output_eligible_under_lock_filter(
+                &OutputRef::from(note.note_id),
+                target_height,
+                lock_filter))
+    }
+    /// Returns whether the output referenced by `output` is currently locked as of `target_height`.
+    pub(crate) fn is_output_locked_at(
+        &self,
+        output: &OutputRef,
+        target_height: TargetHeight,
+    ) -> bool {
+        match output.pool() {
+            PoolType::Shielded(pool) => {
+                // An index that doesn't fit in `u16` can't refer to a shielded output.
+                let note_id = u16::try_from(output.output_index())
+                    .ok()
+                    .map(|index| NoteId::new(*output.txid(), pool, index));
+                note_id
+                    .and_then(|note_id| self.get_received_note(note_id))
+                    .and_then(|note| note.lock_expiry_height)
+                    .is_some_and(|h| h >= BlockHeight::from(target_height))
+            }
+            PoolType::Transparent => {
+                let outpoint = OutPoint::new((*output.txid()).into(), output.output_index());
+                self.transparent_received_outputs
+                    .get(&outpoint)
+                    .and_then(|txo| txo.lock_expiry_height)
+                    .is_some_and(|h| h >= BlockHeight::from(target_height))
+            }
+        }
+    }
+
+    /// Returns the lock owner for the given output if it is currently locked.
+    pub(crate) fn output_lock_owner_at(
+        &self,
+        output: &OutputRef,
+        target_height: TargetHeight,
+    ) -> Option<LockOwner> {
+        match output.pool() {
+            PoolType::Shielded(pool) => {
+                // An index that doesn't fit in `u16` can't refer to a shielded output.
+                let note_id = u16::try_from(output.output_index())
+                    .ok()
+                    .map(|index| NoteId::new(*output.txid(), pool, index));
+                note_id
+                    .and_then(|note_id| self.get_received_note(note_id))
+                    .and_then(|note| {
+                        let expiry = note.lock_expiry_height?;
+                        if expiry >= BlockHeight::from(target_height) {
+                            note.lock_owner
+                        } else {
+                            None
+                        }
+                    })
+            }
+            PoolType::Transparent => {
+                let outpoint = OutPoint::new((*output.txid()).into(), output.output_index());
+                self.transparent_received_outputs
+                    .get(&outpoint)
+                    .and_then(|txo| {
+                        let expiry = txo.lock_expiry_height?;
+                        if expiry >= BlockHeight::from(target_height) {
+                            txo.lock_owner
+                        } else {
+                            None
+                        }
+                    })
+            }
+        }
+    }
+
+    /// Returns whether `output` is eligible for selection under `lock_filter` as of
+    /// `target_height`.
+    pub(crate) fn is_output_eligible_under_lock_filter(
+        &self,
+        output: &OutputRef,
+        target_height: TargetHeight,
+        lock_filter: LockFilter<'_>,
+    ) -> bool {
+        match lock_filter {
+            LockFilter::Unfiltered => true,
+            LockFilter::Policy(policy) => {
+                !self.is_output_locked_at(output, target_height)
+                    || self.output_lock_owner_at(output, target_height)
+                        .is_some_and(|owner| policy.overridable_owners().contains(&owner))
+            }
+        }
+    }
+
+    /// Returns the account that owns the output referenced by `output`, if known.
+    pub(crate) fn account_for_output_ref(
+        &self,
+        output: &OutputRef,
+    ) -> Result<Option<AccountId>, Error> {
+        match output.pool() {
+            PoolType::Shielded(pool) => {
+                // An index that doesn't fit in `u16` can't refer to a shielded output.
+                let note_id = u16::try_from(output.output_index())
+                    .ok()
+                    .map(|index| NoteId::new(*output.txid(), pool, index));
+                Ok(note_id
+                    .and_then(|note_id| self.get_received_note(note_id))
+                    .map(|note| note.account_id()))
+            }
+            #[cfg(feature = "transparent-inputs")]
+            PoolType::Transparent => {
+                let outpoint = OutPoint::new((*output.txid()).into(), output.output_index());
+                Ok(self
+                    .transparent_received_outputs
+                    .get(&outpoint)
+                    .map(|txo| txo.account_id))
+            }
+            #[cfg(not(feature = "transparent-inputs"))]
+            PoolType::Transparent => Ok(None),
+        }
+    }
+
+    /// Returns whether the lock on `output` may be acquired by `owner` as of the chain tip.
+    pub(crate) fn is_output_lockable_by(
+        &self,
+        output: &OutputRef,
+        owner: LockOwner,
+    ) -> Result<bool, Error> {
+        let chain_tip = self.chain_height()?;
+        let (current_expiry, current_owner) = match output.pool() {
+            PoolType::Shielded(pool) => {
+                // An index that doesn't fit in `u16` can't refer to a shielded output.
+                let note_id = u16::try_from(output.output_index())
+                    .ok()
+                    .map(|index| NoteId::new(*output.txid(), pool, index));
+                match note_id.and_then(|note_id| self.get_received_note(note_id)) {
+                    Some(note) => (note.lock_expiry_height, note.lock_owner),
+                    None => return Ok(false),
+                }
+            }
+            PoolType::Transparent => {
+                let outpoint = OutPoint::new((*output.txid()).into(), output.output_index());
+                match self.transparent_received_outputs.get(&outpoint) {
+                    Some(txo) => (txo.lock_expiry_height, txo.lock_owner),
+                    None => return Ok(false),
+                }
+            }
+        };
+        Ok(current_expiry.is_none()
+            || current_expiry.is_some_and(|h| chain_tip.is_some_and(|tip| h <= tip))
+            || current_owner == Some(owner))
+    }
+
+    /// Unlocks all outputs that have been recorded as spent by the given transaction.
+    ///
+    /// This is called after marking notes and UTXOs as spent in `store_transactions_to_be_sent`,
+    /// since the spend records now prevent them from being selected by subsequent proposals.
+    pub(crate) fn unlock_outputs_spent_in(&mut self, txid: TxId) {
+        for (note_id, spending_txid) in self.received_note_spends.iter() {
+            if *spending_txid == txid {
+                if let Some(note) =
+                    self.received_notes.0.iter_mut().find(|n| n.note_id == *note_id)
+                {
+                    note.lock_expiry_height = None;
+                    note.lock_owner = None;
+                }
+            }
+        }
+        #[cfg(feature = "transparent-inputs")]
+        for (outpoint, spending_txid) in self.transparent_received_output_spends.iter() {
+            if *spending_txid == txid {
+                if let Some(txo) = self.transparent_received_outputs.get_mut(outpoint) {
+                    txo.lock_expiry_height = None;
+                    txo.lock_owner = None;
+                }
+            }
+        }
     }
 
     /// To be pending a note must be:
@@ -578,6 +797,23 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         Ok(())
     }
 
+    #[cfg(feature = "orchard")]
+    pub(crate) fn mark_ironwood_note_spent(
+        &mut self,
+        nf: orchard::note::Nullifier,
+        txid: TxId,
+    ) -> Result<(), Error> {
+        let note_id = self
+            .received_notes
+            .iter()
+            .filter(|v| v.nullifier() == Some(&Nullifier::Ironwood(nf)))
+            .map(|v| v.note_id())
+            .next()
+            .ok_or(Error::NoteNotFound)?;
+        self.received_note_spends.insert_spend(note_id, txid);
+        Ok(())
+    }
+
     pub(crate) fn max_zip32_account_index(
         &self,
         seed_fingerprint: &SeedFingerprint,
@@ -622,6 +858,20 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             self.received_note_spends.insert_spend(note_id, spent_in);
         }
     }
+
+    #[cfg(feature = "orchard")]
+    pub(crate) fn insert_received_ironwood_note(
+        &mut self,
+        note_id: NoteId,
+        output: &WalletIronwoodOutput<AccountId>,
+        spent_in: Option<TxId>,
+    ) {
+        self.received_notes
+            .insert_received_note(ReceivedNote::from_wallet_ironwood_output(note_id, output));
+        if let Some(spent_in) = spent_in {
+            self.received_note_spends.insert_spend(note_id, spent_in);
+        }
+    }
     pub(crate) fn insert_sapling_nullifier_map(
         &mut self,
         block_height: BlockHeight,
@@ -659,6 +909,34 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             for nf in nullifiers.iter() {
                 self.nullifiers
                     .insert(block_height, u32::from(*tx_index), Nullifier::Orchard(*nf));
+            }
+            match self.tx_locator.entry((block_height, u32::from(*tx_index))) {
+                Entry::Occupied(x) => {
+                    if txid == x.get() {
+                        // This is a duplicate entry
+                        continue;
+                    } else {
+                        return Err(Error::ConflictingTxLocator);
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(*txid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "orchard")]
+    pub(crate) fn insert_ironwood_nullifier_map(
+        &mut self,
+        block_height: BlockHeight,
+        new_entries: &[(TxIndex, TxId, Vec<orchard::note::Nullifier>)],
+    ) -> Result<(), Error> {
+        for (tx_index, txid, nullifiers) in new_entries {
+            for nf in nullifiers.iter() {
+                self.nullifiers
+                    .insert(block_height, u32::from(*tx_index), Nullifier::Ironwood(*nf));
             }
             match self.tx_locator.entry((block_height, u32::from(*tx_index))) {
                 Entry::Occupied(x) => {
@@ -735,6 +1013,29 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         Ok(None)
     }
 
+    #[cfg(feature = "orchard")]
+    pub(crate) fn get_ironwood_max_checkpointed_height(
+        &self,
+        chain_tip_height: BlockHeight,
+        min_confirmations: NonZeroU32,
+    ) -> Result<Option<BlockHeight>, Error> {
+        let max_checkpoint_height =
+            u32::from(chain_tip_height).saturating_sub(u32::from(min_confirmations) - 1);
+        // scan backward and find the first checkpoint that matches a blockheight prior to max_checkpoint_height
+        for height in (0..=max_checkpoint_height).rev() {
+            let height = BlockHeight::from_u32(height);
+            if self
+                .ironwood_tree
+                .store()
+                .get_checkpoint(&height)?
+                .is_some()
+            {
+                return Ok(Some(height));
+            }
+        }
+        Ok(None)
+    }
+
     /// Get the unscanned ranges from the scan queue and their corresponding sapling tree indices
     /// This can be used to determine if a note is in an unscanned range and therefore not spendable
     pub(crate) fn unscanned_ranges(
@@ -775,7 +1076,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     pub(crate) fn scan_complete(
         &mut self,
         range: Range<BlockHeight>,
-        wallet_note_positions: &[(ShieldedProtocol, Position)],
+        wallet_note_positions: &[(ShieldedPool, Position)],
     ) -> Result<(), Error> {
         let wallet_birthday = self.get_wallet_birthday()?;
 
@@ -788,17 +1089,28 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             let mut required_sapling_subtrees = BTreeSet::new();
             #[cfg(feature = "orchard")]
             let mut required_orchard_subtrees = BTreeSet::new();
+            #[cfg(feature = "orchard")]
+            let mut required_ironwood_subtrees = BTreeSet::new();
             for (protocol, position) in wallet_note_positions {
                 match protocol {
-                    ShieldedProtocol::Sapling => {
+                    ShieldedPool::Sapling => {
                         required_sapling_subtrees.insert(
                             Address::above_position(SAPLING_SHARD_HEIGHT.into(), *position).index(),
                         );
                     }
-                    ShieldedProtocol::Orchard => {
+                    ShieldedPool::Orchard => {
                         #[cfg(feature = "orchard")]
                         required_orchard_subtrees.insert(
                             Address::above_position(ORCHARD_SHARD_HEIGHT.into(), *position).index(),
+                        );
+
+                        #[cfg(not(feature = "orchard"))]
+                        return Err(Error::OrchardNotEnabled);
+                    }
+                    ShieldedPool::Ironwood => {
+                        #[cfg(feature = "orchard")]
+                        required_ironwood_subtrees.insert(
+                            Address::above_position(IRONWOOD_SHARD_HEIGHT.into(), *position).index(),
                         );
 
                         #[cfg(not(feature = "orchard"))]
@@ -808,7 +1120,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             }
 
             let extended_range = self.extend_range(
-                &ShieldedProtocol::Sapling,
+                &ShieldedPool::Sapling,
                 &range,
                 required_sapling_subtrees,
                 self.params.activation_height(NetworkUpgrade::Sapling),
@@ -818,10 +1130,21 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             #[cfg(feature = "orchard")]
             let extended_range = self
                 .extend_range(
-                    &ShieldedProtocol::Orchard,
+                    &ShieldedPool::Orchard,
                     extended_range.as_ref().unwrap_or(&range),
                     required_orchard_subtrees,
                     self.params.activation_height(NetworkUpgrade::Nu5),
+                    wallet_birthday,
+                )?
+                .or(extended_range);
+
+            #[cfg(feature = "orchard")]
+            let extended_range = self
+                .extend_range(
+                    &ShieldedPool::Ironwood,
+                    extended_range.as_ref().unwrap_or(&range),
+                    required_ironwood_subtrees,
+                    self.params.activation_height(NetworkUpgrade::Nu6_3),
                     wallet_birthday,
                 )?
                 .or(extended_range);
@@ -861,7 +1184,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     // given subtree indices, bounded by the wallet birthday and the fallback start height.
     fn extend_range(
         &self,
-        pool: &ShieldedProtocol,
+        pool: &ShieldedPool,
         range: &Range<BlockHeight>,
         required_subtree_indices: BTreeSet<u64>,
         fallback_start_height: Option<BlockHeight>,
@@ -875,16 +1198,27 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
 
         let shard_end = |index| -> Result<_, Error> {
             match pool {
-                ShieldedProtocol::Sapling => Ok(self
+                ShieldedPool::Sapling => Ok(self
                     .sapling_tree_shard_end_heights
                     .get(&Address::from_parts(SAPLING_SHARD_HEIGHT.into(), index))
                     .cloned()),
-                ShieldedProtocol::Orchard => {
+                ShieldedPool::Orchard => {
                     #[cfg(feature = "orchard")]
                     {
                         Ok(self
                             .orchard_tree_shard_end_heights
                             .get(&Address::from_parts(ORCHARD_SHARD_HEIGHT.into(), index))
+                            .cloned())
+                    }
+                    #[cfg(not(feature = "orchard"))]
+                    panic!("Unsupported pool")
+                }
+                ShieldedPool::Ironwood => {
+                    #[cfg(feature = "orchard")]
+                    {
+                        Ok(self
+                            .ironwood_tree_shard_end_heights
+                            .get(&Address::from_parts(IRONWOOD_SHARD_HEIGHT.into(), index))
                             .cloned())
                     }
                     #[cfg(not(feature = "orchard"))]
@@ -1081,6 +1415,94 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
 
             let max_tree_size = Some(min_idx << ORCHARD_SHARD_HEIGHT);
             let min_tree_size = Some((max_idx + 1) << ORCHARD_SHARD_HEIGHT);
+
+            Ok(start_size.or(min_tree_size).zip(max_tree_size).map(
+                |(min_tree_size, max_tree_size)| {
+                    Ratio::new(scanned_count, max_tree_size - min_tree_size)
+                },
+            ))
+        }
+    }
+
+    #[cfg(feature = "orchard")]
+    pub(crate) fn ironwood_scan_progress(
+        &self,
+        birthday_height: &BlockHeight,
+        fully_scanned_height: &BlockHeight,
+        chain_tip_height: &BlockHeight,
+    ) -> Result<Option<Ratio<u64>>, Error> {
+        if fully_scanned_height == chain_tip_height {
+            let outputs_sum = self
+                .blocks
+                .iter()
+                .filter(|(height, _)| height >= &birthday_height)
+                .fold(0, |sum, (_, block)| {
+                    sum + block.ironwood_action_count.unwrap_or(0)
+                });
+            Ok(Some(Ratio::new(
+                u64::from(outputs_sum),
+                u64::from(outputs_sum),
+            )))
+        } else {
+            // Get the starting note commitment tree size from the wallet birthday, or failing that
+            // from the blocks table.
+            let start_size = self
+                .accounts
+                .values()
+                .filter_map(|account| {
+                    if account.birthday().height() == *birthday_height {
+                        Some(
+                            account
+                                .birthday()
+                                .prior_chain_state()
+                                .final_ironwood_tree()
+                                .tree_size(),
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .next()
+                .or_else(|| {
+                    self.blocks
+                        .iter()
+                        .filter(|(height, _)| height <= &birthday_height)
+                        .map(|(_, block)| {
+                            u64::from(
+                                block.ironwood_commitment_tree_size.unwrap_or(0)
+                                    - block.ironwood_action_count.unwrap_or(0),
+                            )
+                        })
+                        .max()
+                });
+
+            // Compute the total blocks scanned so far above the starting height
+            let scanned_count = self
+                .blocks
+                .iter()
+                .filter(|(height, _)| height > &birthday_height)
+                .fold(0_u64, |acc, (_, block)| {
+                    acc + u64::from(block.ironwood_action_count.unwrap_or(0))
+                });
+
+            // We don't have complete information on how many outputs will exist in the shard at
+            // the chain tip without having scanned the chain tip block, so we overestimate by
+            // computing the maximum possible number of notes directly from the shard indices.
+            //
+            // TODO: it would be nice to be able to reliably have the size of the commitment tree
+            // at the chain tip without having to have scanned that block.
+
+            let shard_index_iter = self
+                .ironwood_tree_shard_end_heights
+                .iter()
+                .filter(|(_, height)| height > &birthday_height)
+                .map(|(address, _)| address.index());
+
+            let min_idx = shard_index_iter.clone().min().unwrap_or(0);
+            let max_idx = shard_index_iter.max().unwrap_or(0);
+
+            let max_tree_size = Some(min_idx << IRONWOOD_SHARD_HEIGHT);
+            let min_tree_size = Some((max_idx + 1) << IRONWOOD_SHARD_HEIGHT);
 
             Ok(start_size.or(min_tree_size).zip(max_tree_size).map(
                 |(min_tree_size, max_tree_size)| {

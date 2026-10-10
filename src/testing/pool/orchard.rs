@@ -2,6 +2,19 @@ use crate::testing;
 
 use zcash_client_backend::data_api::testing::orchard::OrchardPoolTester;
 use zcash_client_backend::data_api::testing::sapling::SaplingPoolTester;
+use zcash_client_backend::{
+    data_api::{
+        Account as _, InputSource as _, OutputLockStore as _, WalletRead as _,
+        error::LockError,
+        testing::{AddressType, IronwoodFvk, TestBuilder, pool::ShieldedPoolTester},
+        wallet::{ConfirmationsPolicy, TargetHeight, input_selection::LockFilter},
+    },
+    wallet::{LockOwner, OutputRef},
+};
+use zcash_primitives::block::BlockHash;
+use zcash_protocol::{PoolType, ShieldedPool, value::Zatoshis};
+
+use crate::testing::{MemBlockCache, TestMemDbFactory};
 
 #[test]
 fn send_single_step_proposed_transfer() {
@@ -49,6 +62,12 @@ fn spend_fails_on_unverified_notes() {
 #[ignore] //FIXME
 fn spend_fails_on_locked_notes() {
     testing::pool::spend_fails_on_locked_notes::<OrchardPoolTester>()
+}
+
+#[test]
+#[cfg(feature = "orchard")]
+fn single_note_selection_honors_lock_tier_preference() {
+    testing::pool::single_note_selection_honors_lock_tier_preference::<OrchardPoolTester>()
 }
 
 #[test]
@@ -168,4 +187,162 @@ fn scan_cached_blocks_detects_spends_out_of_order() {
 #[ignore] //FIXME
 fn receive_two_notes_with_same_value() {
     testing::pool::receive_two_notes_with_same_value::<OrchardPoolTester>()
+}
+
+#[test]
+fn select_single_spendable_note_finds_covering_note_after_smaller_notes() {
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(TestMemDbFactory::new())
+        .with_block_cache(MemBlockCache::new())
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+
+    let dfvk = OrchardPoolTester::test_account_fvk(&st);
+    let (h, _, _) = st.generate_next_block(
+        &dfvk,
+        AddressType::DefaultExternal,
+        Zatoshis::const_from_u64(10_000),
+    );
+    st.generate_next_block(
+        &dfvk,
+        AddressType::DefaultExternal,
+        Zatoshis::const_from_u64(10_000),
+    );
+    st.generate_next_block(
+        &dfvk,
+        AddressType::DefaultExternal,
+        Zatoshis::const_from_u64(40_000),
+    );
+    st.scan_cached_blocks(h, 3);
+
+    let account_id = st.test_account().unwrap().account().id();
+    let target_height = TargetHeight::from(st.wallet().chain_height().unwrap().unwrap() + 1);
+    let notes = st
+        .wallet()
+        .select_single_spendable_note(
+            account_id,
+            Zatoshis::const_from_u64(15_000),
+            &[ShieldedPool::Orchard],
+            target_height,
+            ConfirmationsPolicy::MIN,
+            &[],
+            LockFilter::Unfiltered,
+        )
+        .unwrap();
+
+    assert_eq!(notes.orchard().len(), 1);
+    assert_eq!(
+        notes.orchard()[0].note_value().unwrap(),
+        Zatoshis::const_from_u64(40_000)
+    );
+}
+
+#[test]
+fn select_single_spendable_note_uses_first_pool_in_sources() {
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(TestMemDbFactory::new())
+        .with_block_cache(MemBlockCache::new())
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+
+    let orchard_fvk = OrchardPoolTester::test_account_fvk(&st);
+    let ironwood_fvk = IronwoodFvk(orchard_fvk.clone());
+    let (h, _, _) = st.generate_next_block(
+        &orchard_fvk,
+        AddressType::DefaultExternal,
+        Zatoshis::const_from_u64(40_000),
+    );
+    st.generate_next_block(
+        &ironwood_fvk,
+        AddressType::DefaultExternal,
+        Zatoshis::const_from_u64(40_000),
+    );
+    st.scan_cached_blocks(h, 2);
+
+    let account_id = st.test_account().unwrap().account().id();
+    let target_height = TargetHeight::from(st.wallet().chain_height().unwrap().unwrap() + 1);
+    let notes = st
+        .wallet()
+        .select_single_spendable_note(
+            account_id,
+            Zatoshis::const_from_u64(15_000),
+            &[ShieldedPool::Ironwood, ShieldedPool::Orchard],
+            target_height,
+            ConfirmationsPolicy::MIN,
+            &[],
+            LockFilter::Unfiltered,
+        )
+        .unwrap();
+
+    assert_eq!(notes.ironwood().len(), 1);
+    assert!(notes.orchard().is_empty());
+}
+
+#[test]
+fn lock_outputs_rejects_output_index_beyond_u16() {
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(TestMemDbFactory::new())
+        .with_block_cache(MemBlockCache::new())
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+
+    let dfvk = OrchardPoolTester::test_account_fvk(&st);
+    let (h, _, _) = st.generate_next_block(
+        &dfvk,
+        AddressType::DefaultExternal,
+        Zatoshis::const_from_u64(10_000),
+    );
+    st.scan_cached_blocks(h, 1);
+
+    // An index that only matches the note if truncated to `u16`.
+    let note_id = st.wallet().received_notes.iter().next().unwrap().note_id;
+    let output = OutputRef::new(
+        *note_id.txid(),
+        PoolType::ORCHARD,
+        u32::from(note_id.output_index()) + 65536,
+    );
+    assert!(matches!(
+        st.wallet_mut()
+            .lock_outputs(&[output], LockOwner::new([7; 32]), h + 100),
+        Err(LockError::LockFailure(failed)) if failed == output
+    ));
+    assert!(
+        st.wallet()
+            .received_notes
+            .iter()
+            .all(|note| note.lock_owner.is_none())
+    );
+}
+
+#[test]
+fn get_locked_outputs_without_chain_tip() {
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(TestMemDbFactory::new())
+        .with_block_cache(MemBlockCache::new())
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+
+    let dfvk = OrchardPoolTester::test_account_fvk(&st);
+    let (h, _, _) = st.generate_next_block(
+        &dfvk,
+        AddressType::DefaultExternal,
+        Zatoshis::const_from_u64(10_000),
+    );
+    st.scan_cached_blocks(h, 1);
+
+    // Forget the chain tip.
+    st.wallet_mut().scan_queue.0.clear();
+    assert_eq!(st.wallet().chain_height().unwrap(), None);
+
+    let note_id = st.wallet().received_notes.iter().next().unwrap().note_id;
+    let output = OutputRef::from(note_id);
+    st.wallet_mut()
+        .lock_outputs(&[output], LockOwner::new([7; 32]), h + 100)
+        .unwrap();
+
+    let account_id = st.test_account().unwrap().account().id();
+    assert_eq!(
+        st.wallet().get_locked_outputs(account_id).unwrap(),
+        vec![output]
+    );
 }

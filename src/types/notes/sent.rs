@@ -5,12 +5,15 @@ use zcash_client_backend::{
     data_api::{SentTransaction, SentTransactionOutput},
     wallet::{NoteId, Recipient},
 };
-use zcash_protocol::{PoolType, ShieldedProtocol::Sapling, TxId, memo::Memo, value::Zatoshis};
+use zcash_protocol::{PoolType, ShieldedPool::Sapling, TxId, memo::Memo, value::Zatoshis};
 
 use crate::AccountId;
 
 #[cfg(feature = "orchard")]
-use zcash_protocol::ShieldedProtocol::Orchard;
+use zcash_protocol::ShieldedPool::Ironwood;
+
+#[cfg(feature = "orchard")]
+use zcash_protocol::ShieldedPool::Orchard;
 
 #[derive(PartialEq, PartialOrd, Eq, Ord, Debug, Clone)]
 pub enum SentNoteId {
@@ -58,7 +61,7 @@ impl SentNoteTable {
             Recipient::EphemeralTransparent { .. } => PoolType::Transparent,
             #[cfg(feature = "transparent-inputs")]
             Recipient::InternalTransparent { .. } => PoolType::Transparent,
-            Recipient::InternalAccount { note, .. } => PoolType::Shielded(note.protocol()),
+            Recipient::InternalShielded { note, .. } => PoolType::Shielded(note.pool()),
         };
         match pool_type {
             PoolType::Transparent => {
@@ -109,7 +112,7 @@ impl SentNoteTable {
             Recipient::EphemeralTransparent { .. } => PoolType::Transparent,
             #[cfg(feature = "transparent-inputs")]
             Recipient::InternalTransparent { .. } => PoolType::Transparent,
-            Recipient::InternalAccount { note, .. } => PoolType::Shielded(note.protocol()),
+            Recipient::InternalShielded { note, .. } => PoolType::Shielded(note.pool()),
         };
         match pool_type {
             PoolType::Transparent => {
@@ -170,7 +173,7 @@ mod serialization {
     use super::*;
     use crate::{error::Error, proto::memwallet as proto, read_optional};
     use zcash_address::ZcashAddress;
-    use zcash_protocol::ShieldedProtocol;
+    use zcash_protocol::ShieldedPool;
 
     #[cfg(feature = "transparent-inputs")]
     use {
@@ -209,8 +212,9 @@ mod serialization {
                     tx_id: Some(note_id.txid().into()),
                     output_index: note_id.output_index().into(),
                     pool: match note_id.protocol() {
-                        ShieldedProtocol::Sapling => proto::PoolType::ShieldedSapling as i32,
-                        ShieldedProtocol::Orchard => proto::PoolType::ShieldedOrchard as i32,
+                        ShieldedPool::Sapling => proto::PoolType::ShieldedSapling as i32,
+                        ShieldedPool::Orchard => proto::PoolType::ShieldedOrchard as i32,
+                        ShieldedPool::Ironwood => proto::PoolType::ShieldedIronwood as i32,
                     },
                 },
                 SentNoteId::Transparent { txid, output_index } => proto::NoteId {
@@ -238,8 +242,16 @@ mod serialization {
                     Orchard,
                     note_id.output_index.try_into()?,
                 )),
+                #[cfg(feature = "orchard")]
+                proto::PoolType::ShieldedIronwood => SentNoteId::Shielded(NoteId::new(
+                    read_optional!(note_id, tx_id)?.try_into()?,
+                    Ironwood,
+                    note_id.output_index.try_into()?,
+                )),
                 #[cfg(not(feature = "orchard"))]
-                proto::PoolType::ShieldedOrchard => return Err(Error::OrchardNotEnabled),
+                proto::PoolType::ShieldedOrchard | proto::PoolType::ShieldedIronwood => {
+                    return Err(Error::OrchardNotEnabled)
+                }
                 proto::PoolType::Transparent => SentNoteId::Transparent {
                     txid: read_optional!(note_id, tx_id)?.try_into()?,
                     output_index: note_id.output_index,
@@ -280,8 +292,10 @@ mod serialization {
                         PoolType::Shielded(Sapling) => proto::PoolType::ShieldedSapling,
                         #[cfg(feature = "orchard")]
                         PoolType::Shielded(Orchard) => proto::PoolType::ShieldedOrchard,
+                        #[cfg(feature = "orchard")]
+                        PoolType::Shielded(Ironwood) => proto::PoolType::ShieldedIronwood,
                         #[cfg(not(feature = "orchard"))]
-                        _ => panic!("Orchard not enabled"),
+                        _ => panic!("Orchard/Ironwood not enabled"),
                     } as i32),
 
                     account_id: None,
@@ -317,12 +331,12 @@ mod serialization {
                     outpoint: None,
                     note: None,
                 },
-                Recipient::InternalAccount {
+                Recipient::InternalShielded {
                     receiving_account,
                     external_address,
                     note,
                 } => proto::Recipient {
-                    recipient_type: proto::RecipientType::InternalAccount as i32,
+                    recipient_type: proto::RecipientType::InternalShielded as i32,
 
                     address: external_address.map(|a| a.to_string()),
                     pool_type: None,
@@ -349,8 +363,10 @@ mod serialization {
                             proto::PoolType::ShieldedSapling => PoolType::Shielded(Sapling),
                             #[cfg(feature = "orchard")]
                             proto::PoolType::ShieldedOrchard => PoolType::Shielded(Orchard),
+                            #[cfg(feature = "orchard")]
+                            proto::PoolType::ShieldedIronwood => PoolType::Shielded(Ironwood),
                             #[cfg(not(feature = "orchard"))]
-                            proto::PoolType::ShieldedOrchard => {
+                            proto::PoolType::ShieldedOrchard | proto::PoolType::ShieldedIronwood => {
                                 return Err(Error::OrchardNotEnabled);
                             }
                         },
@@ -369,7 +385,7 @@ mod serialization {
                         outpoint: read_optional!(recipient, outpoint)?.try_into()?,
                     }
                 }
-                proto::RecipientType::InternalAccount => Recipient::InternalAccount {
+                proto::RecipientType::InternalShielded => Recipient::InternalShielded {
                     receiving_account: read_optional!(recipient, account_id)?.into(),
                     external_address: recipient.address.map(|a| a.parse()).transpose()?,
                     note: Box::new(read_optional!(recipient, note)?.into()),
@@ -395,13 +411,13 @@ mod serialization {
         use super::*;
         use crate::proto::memwallet as proto;
 
-        use zcash_protocol::ShieldedProtocol;
+        use zcash_protocol::ShieldedPool;
 
         #[test]
         fn proto_roundtrip_recipient() {
             let recipient = Recipient::<AccountId>::External{
                 recipient_address: ZcashAddress::try_from_encoded("uregtest1a7mkafdn9c87xywjnyup65uker8tx3y72r9f6elcfm6uh263c9s6smcw6xm5m8k8eythcreuyqktp9z7mtpcd6jsm5xw7skgdcfjx84z").unwrap(),
-                output_pool: PoolType::Shielded(ShieldedProtocol::Sapling),
+                output_pool: PoolType::Shielded(ShieldedPool::Sapling),
         };
             let proto = proto::Recipient::from(recipient.clone());
             let recipient2 = Recipient::<AccountId>::try_from(proto.clone()).unwrap();
